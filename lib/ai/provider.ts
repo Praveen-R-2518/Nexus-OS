@@ -172,15 +172,17 @@ export type RecordAiUsageParams = {
 export async function recordAiUsage(
   supabase: SupabaseClient,
   params: RecordAiUsageParams,
+  signal?: AbortSignal,
 ): Promise<void> {
   try {
-    await supabase.from("ai_usage").insert({
+    const insert = supabase.from("ai_usage").insert({
       team_id: params.teamId,
       workflow_name: params.operation,
       model: params.model,
       input_tokens: params.inputTokens ?? null,
       output_tokens: params.outputTokens ?? null,
     });
+    await (signal ? insert.abortSignal(signal) : insert);
   } catch {
     /* best-effort: never let usage logging break the caller */
   }

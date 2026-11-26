@@ -272,18 +272,19 @@ export async function rateLimitDurable(
   namespace: string,
   limit: number,
   windowMs: number,
-  options?: { key?: string },
+  options?: { key?: string; signal?: AbortSignal },
 ): Promise<NextResponse | null> {
   const client = options?.key ?? clientKey(request) ?? "__noip__";
   const key = `${namespace}:${client}`;
 
   try {
     const supabase = createServerClient();
-    const { data, error } = await supabase.rpc("rate_limit_hit", {
+    const query = supabase.rpc("rate_limit_hit", {
       p_key: key,
       p_max: limit,
       p_window_ms: windowMs,
     });
+    const { data, error } = await (options?.signal ? query.abortSignal(options.signal) : query);
     if (error) throw error;
 
     const result = (data ?? null) as RateLimitHitResult | null;
@@ -347,6 +348,19 @@ export async function readJsonObjectWithLimit(
 function bearerToken(request: Request): string {
   const header = request.headers.get("authorization") ?? "";
   return header.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? "";
+}
+
+/** Authenticates the Cron follow-up drain with its own deployment secret. */
+export function requireFollowupSchedulerToken(request: Request): NextResponse | null {
+  const expected = process.env.FOLLOWUP_SCHEDULER_TOKEN?.trim();
+  if (!expected || [process.env.N8N_BOOTSTRAP_TOKEN, process.env.N8N_INGEST_TOKEN]
+    .some((token) => token && constantTimeEqual(token.trim(), expected))) {
+    return jsonError("Follow-up scheduler endpoint is not configured", 503);
+  }
+
+  return constantTimeEqual(bearerToken(request), expected)
+    ? null
+    : jsonError("Unauthorized", 401);
 }
 
 /**

@@ -34,6 +34,7 @@ export type DraftReplyParams = {
   teamId: string;
   workspaceId?: string | null;
   supabase?: SupabaseClient;
+  signal?: AbortSignal;
 };
 
 export type DraftReplyResponse = {
@@ -119,7 +120,7 @@ export async function draftReply(params: DraftReplyParams): Promise<DraftReplyRe
       { role: "system", content: system },
       { role: "user", content: user },
     ],
-  });
+  }, params.signal ? { signal: params.signal, maxRetries: 0 } : undefined);
 
   const text = completion.choices?.[0]?.message?.content;
   if (!text) throw new Error("draftReply: empty model response");
@@ -134,7 +135,7 @@ export async function draftReply(params: DraftReplyParams): Promise<DraftReplyRe
       operation: "draft",
       inputTokens,
       outputTokens,
-    });
+    }, params.signal);
   }
 
   return { draft, model, source: "openai" };
