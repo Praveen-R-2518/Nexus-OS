@@ -152,6 +152,7 @@ export interface FetchStuckInboundEventsOptions {
   maxAttempts: number;
   /** Batch size cap. */
   limit: number;
+  nativeChannels?: ScopedInboundChannel[];
 }
 
 /**
@@ -166,14 +167,19 @@ export async function fetchStuckInboundEvents(
 ): Promise<StuckInboundEvent[]> {
   const cutoff = new Date(Date.now() - options.olderThanMinutes * 60_000).toISOString();
 
-  const { data, error } = await supabase
+  let query = supabase
     .from(INBOUND_EVENTS_TABLE)
     .select("id, platform, raw_payload, workspace_id, team_id, attempts")
     .in("status", ["received", "failed"])
     .lt("received_at", cutoff)
-    .lt("attempts", options.maxAttempts)
-    .order("received_at", { ascending: true })
-    .limit(options.limit);
+    .lt("attempts", options.maxAttempts);
+  const nativeMeta = options.nativeChannels?.filter((channel) =>
+    channel === "facebook" || channel === "instagram" || channel === "whatsapp") ?? [];
+  if (nativeMeta.length) query = query.not("platform", "in", `(${nativeMeta.join(",")})`);
+  if (options.nativeChannels?.includes("gmail")) {
+    query = query.or("platform.neq.gmail,raw_payload->>__source.eq.email");
+  }
+  const { data, error } = await query.order("received_at", { ascending: true }).limit(options.limit);
 
   if (error || !Array.isArray(data)) return [];
 

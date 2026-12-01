@@ -354,6 +354,8 @@ const schedulerTokens = {
   followups: "FOLLOWUP_SCHEDULER_TOKEN",
   peopleMatching: "PEOPLE_MATCH_SCHEDULER_TOKEN",
   dailyReports: "DAILY_REPORT_SCHEDULER_TOKEN",
+  nativeInbound: "NATIVE_INBOUND_SCHEDULER_TOKEN",
+  nativeGmail: "NATIVE_GMAIL_SCHEDULER_TOKEN",
 } as const;
 
 export function requireSchedulerToken(

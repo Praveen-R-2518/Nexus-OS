@@ -21,6 +21,8 @@ import { getWorkspaceGmailCredential } from "@/lib/gmail/credentials";
 import { forwardInboundToN8n } from "@/lib/n8n-intake";
 import { markInboundEventsStatus, recordInboundEvent } from "@/lib/inbound-events";
 
+import { nativeInboundChannels } from "@/lib/native-inbound/routing";
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
@@ -40,6 +42,9 @@ export async function POST(request: Request) {
 
   const unauthorized = requireN8nBootstrapToken(request);
   if (unauthorized) return unauthorized;
+  if (nativeInboundChannels().includes("gmail")) {
+    return NextResponse.json({ status: "native_gmail_owner" });
+  }
 
   let workspaceId: string | null = null;
   let jobId: string | null = null;

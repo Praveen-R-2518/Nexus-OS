@@ -29,19 +29,19 @@ export type EmbedBatchUsage = {
 };
 
 /** Embed a single string. Returns a 1536-dim vector. */
-export async function embedText(text: string): Promise<number[]> {
-  const [vector] = await embedBatch([text]);
+export async function embedText(text: string, signal?: AbortSignal): Promise<number[]> {
+  const [vector] = await embedBatch([text], signal);
   return vector;
 }
 
 /** Embed many strings in one request. Order of the result matches the input order. */
-export async function embedBatch(texts: string[]): Promise<number[][]> {
-  const { vectors } = await embedBatchWithUsage(texts);
+export async function embedBatch(texts: string[], signal?: AbortSignal): Promise<number[][]> {
+  const { vectors } = await embedBatchWithUsage(texts, signal);
   return vectors;
 }
 
 /** Same as embedBatch, plus prompt token usage for People cost accounting. */
-export async function embedBatchWithUsage(texts: string[]): Promise<EmbedBatchUsage> {
+export async function embedBatchWithUsage(texts: string[], signal?: AbortSignal): Promise<EmbedBatchUsage> {
   if (texts.length === 0) return { vectors: [], inputTokens: 0 };
 
   if (isMockMode()) {
@@ -60,7 +60,7 @@ export async function embedBatchWithUsage(texts: string[]): Promise<EmbedBatchUs
     input: texts,
     // pgvector column is vector(1536); large models must request reduced dimensions.
     dimensions: 1536,
-  });
+  }, signal ? { signal, maxRetries: 0 } : undefined);
   const promptTokens = response.usage?.prompt_tokens;
   return {
     vectors: response.data.map((d) => d.embedding as number[]),
