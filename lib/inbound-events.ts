@@ -152,6 +152,7 @@ export interface FetchStuckInboundEventsOptions {
   maxAttempts: number;
   /** Batch size cap. */
   limit: number;
+  nativeChannels?: ScopedInboundChannel[];
 }
 
 /**
@@ -166,14 +167,19 @@ export async function fetchStuckInboundEvents(
 ): Promise<StuckInboundEvent[]> {
   const cutoff = new Date(Date.now() - options.olderThanMinutes * 60_000).toISOString();
 
-  const { data, error } = await supabase
+  let query = supabase
     .from(INBOUND_EVENTS_TABLE)
     .select("id, platform, raw_payload, workspace_id, team_id, attempts")
     .in("status", ["received", "failed"])
     .lt("received_at", cutoff)
-    .lt("attempts", options.maxAttempts)
-    .order("received_at", { ascending: true })
-    .limit(options.limit);
+    .lt("attempts", options.maxAttempts);
+  const nativeMeta = options.nativeChannels?.filter((channel) =>
+    channel === "facebook" || channel === "instagram" || channel === "whatsapp") ?? [];
+  if (nativeMeta.length) query = query.not("platform", "in", `(${nativeMeta.join(",")})`);
+  if (options.nativeChannels?.includes("gmail")) {
+    query = query.or("platform.neq.gmail,raw_payload->>__source.eq.email");
+  }
+  const { data, error } = await query.order("received_at", { ascending: true }).limit(options.limit);
 
   if (error || !Array.isArray(data)) return [];
 
@@ -285,4 +291,72 @@ export async function reclaimStuckProcessingEvents(
     );
     return 0;
   }
+}
+
+export type ScopedInboundChannel = InboundPlatform | "email";
+
+export type VerifiedInboundAccount = {
+  // Obtain this from the mailbox worker or a verified Meta webhook's receiving account.
+  channel: ScopedInboundChannel;
+  receivingAccountId: string;
+};
+
+export type ScopedInboundEvent = {
+  id: string;
+  team_id: string;
+  workspace_id: string | null;
+  channel: ScopedInboundChannel;
+  receiving_account_id: string;
+  provider_event_id: string;
+  raw_payload: Record<string, unknown>;
+  claim_token: string;
+  claim_expires_at: string;
+};
+
+export async function recordScopedInboundEvent(
+  supabase: SupabaseClient,
+  account: VerifiedInboundAccount,
+  event: { providerEventId: string; payload: Record<string, unknown> },
+): Promise<string> {
+  const { data, error } = await supabase.rpc("record_scoped_inbound_event", {
+    p_channel: account.channel,
+    p_account: account.receivingAccountId,
+    p_provider_event_id: event.providerEventId,
+    p_payload: event.payload,
+  });
+  if (error || typeof data !== "string") throw new Error("Could not record scoped inbound event");
+  return data;
+}
+
+export async function claimScopedInboundEvents(
+  supabase: SupabaseClient,
+  account: VerifiedInboundAccount,
+  teamId: string,
+  limit: number,
+): Promise<ScopedInboundEvent[]> {
+  const { data, error } = await supabase.rpc("claim_scoped_inbound_events", {
+    p_team_id: teamId,
+    p_channel: account.channel,
+    p_account: account.receivingAccountId,
+    p_limit: limit,
+  });
+  if (error) throw new Error("Could not claim scoped inbound events");
+  return data ?? [];
+}
+
+export async function finishScopedInboundEvent(
+  supabase: SupabaseClient,
+  event: ScopedInboundEvent,
+  succeeded: boolean,
+): Promise<boolean> {
+  const { data, error } = await supabase.rpc("finish_scoped_inbound_event", {
+    p_team_id: event.team_id,
+    p_channel: event.channel,
+    p_account: event.receiving_account_id,
+    p_id: event.id,
+    p_token: event.claim_token,
+    p_succeeded: succeeded,
+  });
+  if (error) throw new Error("Could not finish scoped inbound event");
+  return data === true;
 }

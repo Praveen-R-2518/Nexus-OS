@@ -2,165 +2,129 @@ import "server-only";
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { draftReply } from "@/lib/ai/draft";
+import { AiNotConfiguredError } from "@/lib/ai/provider";
 
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 25;
+const MIN_CLAIM_BUDGET_MS = 10_000;
+const FINALIZE_RESERVE_MS = 5_000;
+const AI_TIMEOUT_MS = 20_000;
 
-type LeadEmbed = {
-  id?: string;
-  team_id?: string | null;
-  workspace_id?: string | null;
-  customer_name?: string | null;
-  customer_email?: string | null;
-  intent?: string | null;
-  urgency?: string | null;
-  estimated_value?: number | null;
-  conversation_id?: string | null;
+type Claim = {
+  id: string;
+  team_id: string;
+  claim_token: string;
+  context: {
+    version: string;
+    workspace_id: string | null;
+    customer_name: string | null;
+    intent: string | null;
+    original_message: string | null;
+  } | null;
 };
 
-export type FollowupDrainResult = {
+type DrainCounts = {
   claimed: number;
   processed: number;
   failed: number;
-  skipped: boolean;
+  skipped: number;
 };
 
-function asLead(raw: unknown): LeadEmbed | null {
-  if (!raw || typeof raw !== "object") return null;
-  if (Array.isArray(raw)) return asLead(raw[0]);
-  return raw as LeadEmbed;
-}
-
 function clampLimit(raw: unknown): number {
-  const n = typeof raw === "number" ? raw : Number(raw);
-  if (!Number.isFinite(n)) return DEFAULT_LIMIT;
-  return Math.min(MAX_LIMIT, Math.max(1, Math.floor(n)));
+  const limit = Number(raw);
+  if (!Number.isFinite(limit)) return DEFAULT_LIMIT;
+  return Math.min(MAX_LIMIT, Math.max(1, Math.floor(limit)));
 }
 
-/**
- * Claim due follow-ups and persist approval-gated reply drafts. n8n only orchestrates this
- * function — it must not write followups/reply_drafts via Supabase REST.
- */
-export async function drainDueFollowups(
+function until(deadline: number): AbortSignal {
+  return AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+}
+
+async function processClaim(
   supabase: SupabaseClient,
-  opts?: { limit?: unknown },
-): Promise<FollowupDrainResult> {
-  const limit = clampLimit(opts?.limit);
-  const nowIso = new Date().toISOString();
+  claim: Claim,
+  deadline: number,
+): Promise<"processed" | "failed" | "skipped"> {
+  const args = { p_followup_id: claim.id, p_claim_token: claim.claim_token };
+  const context = claim.context;
+  let failure = "Follow-up tenant references do not match";
 
-  const { data: due, error: dueErr } = await supabase
-    .from("followups")
-    .select(
-      "id, team_id, workspace_id, status, scheduled_for, lead_id, conversation_id, leads(id, team_id, workspace_id, customer_name, customer_email, intent, urgency, estimated_value, conversation_id)",
-    )
-    .in("status", ["pending", "scheduled"])
-    .lte("scheduled_for", nowIso)
-    .not("team_id", "is", null)
-    .order("scheduled_for", { ascending: true })
-    .limit(limit);
-
-  if (dueErr) {
-    throw new Error(dueErr.message);
-  }
-  const rows = due ?? [];
-  if (rows.length === 0) {
-    return { claimed: 0, processed: 0, failed: 0, skipped: true };
-  }
-
-  const ids = rows.map((r) => r.id as string);
-  const { error: claimErr } = await supabase
-    .from("followups")
-    .update({ status: "processing" })
-    .in("id", ids)
-    .in("status", ["pending", "scheduled"]);
-  if (claimErr) {
-    throw new Error(claimErr.message);
-  }
-
-  let processed = 0;
-  let failed = 0;
-
-  for (const row of rows) {
-    const teamId = typeof row.team_id === "string" ? row.team_id : null;
-    const followupId = row.id as string;
-    if (!teamId) {
-      failed += 1;
-      await supabase.from("followups").update({ status: "pending" }).eq("id", followupId);
-      continue;
-    }
-
-    const lead = asLead(row.leads);
-    const workspaceId =
-      (typeof row.workspace_id === "string" ? row.workspace_id : null) ??
-      (lead?.workspace_id ?? null);
-    const conversationId =
-      (typeof row.conversation_id === "string" ? row.conversation_id : null) ??
-      (lead?.conversation_id ?? null);
-
-    let originalMessage = "";
-    if (conversationId) {
-      const { data: conv } = await supabase
-        .from("conversations")
-        .select("message, customer_name")
-        .eq("id", conversationId)
-        .eq("team_id", teamId)
-        .maybeSingle();
-      originalMessage = typeof conv?.message === "string" ? conv.message : "";
-    }
+  if (context) {
+    const aiDeadline = Math.min(Date.now() + AI_TIMEOUT_MS, deadline - FINALIZE_RESERVE_MS);
+    const aiSignal = until(aiDeadline);
 
     try {
+      failure = "Reply provider failed";
+      if (Date.now() >= aiDeadline) throw new Error("Reply draft deadline reached");
+
       const { draft } = await draftReply({
-        customerName: lead?.customer_name ?? undefined,
+        customerName: context.customer_name ?? undefined,
         originalMessage:
-          originalMessage ||
+          context.original_message ||
           "This is a follow-up on an unanswered inquiry. Please draft a short, polite check-in.",
-        classification: {
-          intent_type: lead?.intent ?? "other",
-          follow_up: true,
-        },
-        teamId,
-        workspaceId,
+        classification: { intent_type: context.intent ?? "other", follow_up: true },
+        teamId: claim.team_id,
+        workspaceId: context.workspace_id,
         supabase,
+        signal: aiSignal,
       });
 
-      const { error: draftErr } = await supabase.from("reply_drafts").insert({
-        lead_id: lead?.id ?? row.lead_id,
-        conversation_id: conversationId,
-        team_id: teamId,
-        workspace_id: workspaceId,
-        draft_text: draft.reply_text.trim(),
-        confidence: 0.75,
-        approval_status: "pending",
-        status: "pending_approval",
-      });
-      if (draftErr) throw new Error(draftErr.message);
+      const draftText = draft.reply_text.trim();
+      if (!draftText) throw new Error("Empty reply draft");
 
-      await supabase.from("followups").update({ status: "drafted" }).eq("id", followupId);
-      await supabase.from("workflow_logs").insert({
-        team_id: teamId,
-        workspace_id: workspaceId,
-        workflow_name: "followup",
-        step: "followup_draft_created",
-        result: "success",
-        payload: { lead_id: lead?.id ?? null, followup_id: followupId },
-        timestamp: new Date().toISOString(),
-      });
-      processed += 1;
-    } catch (err) {
-      failed += 1;
-      await supabase.from("followups").update({ status: "pending" }).eq("id", followupId);
-      await supabase.from("workflow_logs").insert({
-        team_id: teamId,
-        workspace_id: workspaceId,
-        workflow_name: "followup",
-        step: "followup_draft_failed",
-        result: "error",
-        payload: { followup_id: followupId },
-        error: err instanceof Error ? err.message.slice(0, 2000) : "draft failed",
-        timestamp: new Date().toISOString(),
-      });
+      failure = "Could not finalize the follow-up draft";
+      const { data, error } = await supabase.rpc("finalize_followup_draft", {
+        ...args,
+        p_context_version: context.version,
+        p_draft_text: draftText,
+      }).abortSignal(until(deadline));
+      if (error) throw error;
+      return data === true ? "processed" : "skipped";
+    } catch (error) {
+      if (error instanceof AiNotConfiguredError) failure = "Reply provider is not configured";
+      else if (failure === "Reply provider failed" && (aiSignal.aborted || Date.now() >= aiDeadline)) {
+        failure = "Reply draft deadline reached";
+      }
     }
   }
 
-  return { claimed: rows.length, processed, failed, skipped: false };
+  // A timed-out finalize may already have committed. Retry is token-fenced,
+  // so it can only release a row still owned by this request.
+  try {
+    const { data, error } = await supabase.rpc("retry_followup_draft", {
+      ...args,
+      p_error: failure,
+    }).abortSignal(until(deadline));
+    if (error) throw error;
+    return data === true ? "failed" : "skipped";
+  } catch {
+    console.error("[followups drain] could not release claim", claim.id);
+    return "failed";
+  }
+}
+
+export async function drainDueFollowups(
+  supabase: SupabaseClient,
+  { limit, deadline }: { limit?: unknown; deadline: number },
+): Promise<{ counts: DrainCounts; queueUnavailable: boolean }> {
+  const cap = clampLimit(limit);
+  const counts: DrainCounts = { claimed: 0, processed: 0, failed: 0, skipped: 0 };
+
+  while (counts.claimed < cap && Date.now() < deadline - MIN_CLAIM_BUDGET_MS) {
+    let claim: Claim | null;
+    try {
+      const { data, error } = await supabase.rpc("claim_due_followup")
+        .abortSignal(until(deadline - FINALIZE_RESERVE_MS));
+      if (error) throw error;
+      claim = data as Claim | null;
+    } catch {
+      return { counts, queueUnavailable: true };
+    }
+
+    if (!claim) break;
+    counts.claimed += 1;
+    counts[await processClaim(supabase, claim, deadline)] += 1;
+  }
+
+  return { counts, queueUnavailable: false };
 }

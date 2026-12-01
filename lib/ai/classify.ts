@@ -36,6 +36,8 @@ export type ClassifyMessageParams = {
   teamId: string;
   workspaceId?: string | null;
   supabase?: SupabaseClient;
+  strict?: boolean;
+  signal?: AbortSignal;
 };
 
 export type ClassifyMessageResponse = {
@@ -73,9 +75,15 @@ function buildUserPayload(params: ClassifyMessageParams): string {
   return lines.join("\n");
 }
 
-function parseClassification(raw: string): ClassificationResult {
+function parseClassification(raw: string, strict?: boolean): ClassificationResult {
   const cleaned = raw.replace(/```json/gi, "").replace(/```/g, "").trim();
   const parsed = JSON.parse(cleaned) as Partial<ClassificationResult>;
+  if (strict && (
+    !parsed || typeof parsed.intent_type !== "string" || typeof parsed.urgency !== "string"
+    || typeof parsed.revenue_risk !== "string" || typeof parsed.summary !== "string"
+    || typeof parsed.recommended_action !== "string" || typeof parsed.needs_human_approval !== "boolean"
+    || typeof parsed.confidence !== "number" || parsed.confidence < 0 || parsed.confidence > 1
+  )) throw new Error("classification_invalid");
   return {
     intent_type: String(parsed.intent_type ?? "general"),
     urgency: String(parsed.urgency ?? "low"),
@@ -120,11 +128,10 @@ export async function classifyMessage(
       { role: "system", content: system },
       { role: "user", content: user },
     ],
-  });
+  }, params.signal ? { signal: params.signal, maxRetries: 0 } : undefined);
 
   const text = completion.choices?.[0]?.message?.content;
   if (!text) throw new Error("classifyMessage: empty model response");
-  const classification = parseClassification(text);
 
   if (params.supabase) {
     const { inputTokens, outputTokens } = extractTokenUsage(completion.usage);
@@ -135,8 +142,8 @@ export async function classifyMessage(
       operation: "classify",
       inputTokens,
       outputTokens,
-    });
+    }, params.signal);
   }
 
-  return { classification, model, source: "openai" };
+  return { classification: parseClassification(text, params.strict), model, source: "openai" };
 }

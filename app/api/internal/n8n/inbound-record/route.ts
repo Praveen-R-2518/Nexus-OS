@@ -9,6 +9,8 @@ import { createServerClient } from "@/lib/supabase";
 import { parseWorkspaceId } from "@/lib/workspace-id";
 import { recordInboundEvent, type InboundPlatform } from "@/lib/inbound-events";
 
+import { nativeInboundChannels } from "@/lib/native-inbound/routing";
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
@@ -68,6 +70,12 @@ export async function POST(request: Request) {
   const rawPayload = Object.prototype.hasOwnProperty.call(body, "raw_payload")
     ? body.raw_payload
     : body;
+
+  const isGenericMailbox = platform === "gmail" && rawPayload && typeof rawPayload === "object"
+    && "__source" in rawPayload && rawPayload.__source === "email";
+  if (!isGenericMailbox && nativeInboundChannels().includes(platform as InboundPlatform)) {
+    return NextResponse.json({ error: "Channel is handled by native intake" }, { status: 409 });
+  }
 
   const workspaceId = parseWorkspaceId(body.workspace_id);
   const teamId = parseWorkspaceId(body.team_id);

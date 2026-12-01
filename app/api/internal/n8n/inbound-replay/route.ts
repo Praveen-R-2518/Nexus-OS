@@ -11,6 +11,7 @@ import {
   fetchStuckInboundEvents,
   reclaimStuckProcessingEvents,
 } from "@/lib/inbound-events";
+import { nativeInboundChannels } from "@/lib/native-inbound/routing";
 import { channelForPlatform, forwardInboundToN8n } from "@/lib/n8n-intake";
 
 export const runtime = "nodejs";
@@ -78,6 +79,7 @@ export async function POST(request: Request) {
     olderThanMinutes,
     maxAttempts,
     limit,
+    nativeChannels: nativeInboundChannels(),
   });
 
   let forwarded = 0;

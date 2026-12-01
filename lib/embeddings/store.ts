@@ -366,13 +366,14 @@ export async function upsertConversationEmbedding(params: {
   sourceId: string;
   content: string;
   metadata?: Record<string, unknown>;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const { supabase, teamId, workspaceId, sourceId, content, metadata } = params;
+  const { supabase, teamId, workspaceId, sourceId, content, metadata, signal } = params;
   const trimmed = content.trim();
   if (!trimmed) return;
   try {
-    const embedding = await embedText(trimmed);
-    await supabase.from("embeddings").insert({
+    const embedding = await embedText(trimmed, signal);
+    const insert = supabase.from("embeddings").insert({
       team_id: teamId,
       workspace_id: workspaceId,
       kind: "conversation",
@@ -381,6 +382,7 @@ export async function upsertConversationEmbedding(params: {
       metadata: metadata ?? {},
       embedding: toVectorLiteral(embedding),
     });
+    await (signal ? insert.abortSignal(signal) : insert);
   } catch {
     /* best-effort */
   }

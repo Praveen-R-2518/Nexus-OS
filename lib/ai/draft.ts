@@ -34,6 +34,8 @@ export type DraftReplyParams = {
   teamId: string;
   workspaceId?: string | null;
   supabase?: SupabaseClient;
+  signal?: AbortSignal;
+  strict?: boolean;
 };
 
 export type DraftReplyResponse = {
@@ -79,9 +81,11 @@ function buildUserPayload(params: DraftReplyParams): string {
   return lines.join("\n");
 }
 
-function parseDraft(raw: string): ReplyDraftResult {
+function parseDraft(raw: string, strict?: boolean): ReplyDraftResult {
   const cleaned = raw.replace(/```json/gi, "").replace(/```/g, "").trim();
   const parsed = JSON.parse(cleaned) as Partial<ReplyDraftResult>;
+  if (strict && (!parsed || typeof parsed.reply_text !== "string"
+    || typeof parsed.approval_required !== "boolean")) throw new Error("draft_invalid");
   return {
     reply_text: String(parsed.reply_text ?? ""),
     approval_required: parsed.approval_required !== false,
@@ -119,11 +123,10 @@ export async function draftReply(params: DraftReplyParams): Promise<DraftReplyRe
       { role: "system", content: system },
       { role: "user", content: user },
     ],
-  });
+  }, params.signal ? { signal: params.signal, maxRetries: 0 } : undefined);
 
   const text = completion.choices?.[0]?.message?.content;
   if (!text) throw new Error("draftReply: empty model response");
-  const draft = parseDraft(text);
 
   if (params.supabase) {
     const { inputTokens, outputTokens } = extractTokenUsage(completion.usage);
@@ -134,8 +137,8 @@ export async function draftReply(params: DraftReplyParams): Promise<DraftReplyRe
       operation: "draft",
       inputTokens,
       outputTokens,
-    });
+    }, params.signal);
   }
 
-  return { draft, model, source: "openai" };
+  return { draft: parseDraft(text, params.strict), model, source: "openai" };
 }

@@ -272,18 +272,19 @@ export async function rateLimitDurable(
   namespace: string,
   limit: number,
   windowMs: number,
-  options?: { key?: string },
+  options?: { key?: string; signal?: AbortSignal },
 ): Promise<NextResponse | null> {
   const client = options?.key ?? clientKey(request) ?? "__noip__";
   const key = `${namespace}:${client}`;
 
   try {
     const supabase = createServerClient();
-    const { data, error } = await supabase.rpc("rate_limit_hit", {
+    const query = supabase.rpc("rate_limit_hit", {
       p_key: key,
       p_max: limit,
       p_window_ms: windowMs,
     });
+    const { data, error } = await (options?.signal ? query.abortSignal(options.signal) : query);
     if (error) throw error;
 
     const result = (data ?? null) as RateLimitHitResult | null;
@@ -347,6 +348,41 @@ export async function readJsonObjectWithLimit(
 function bearerToken(request: Request): string {
   const header = request.headers.get("authorization") ?? "";
   return header.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? "";
+}
+
+const schedulerTokens = {
+  followups: "FOLLOWUP_SCHEDULER_TOKEN",
+  peopleMatching: "PEOPLE_MATCH_SCHEDULER_TOKEN",
+  dailyReports: "DAILY_REPORT_SCHEDULER_TOKEN",
+  nativeInbound: "NATIVE_INBOUND_SCHEDULER_TOKEN",
+  nativeGmail: "NATIVE_GMAIL_SCHEDULER_TOKEN",
+} as const;
+
+export function requireSchedulerToken(
+  request: Request,
+  job: keyof typeof schedulerTokens,
+): NextResponse | null {
+  const variable = schedulerTokens[job];
+  const expected = process.env[variable]?.trim();
+  const otherVariables = [
+    ...Object.values(schedulerTokens).filter((name) => name !== variable),
+    "N8N_BOOTSTRAP_TOKEN",
+    "N8N_INGEST_TOKEN",
+  ];
+  if (!expected || otherVariables.some((name) => {
+    const token = process.env[name]?.trim();
+    return token && constantTimeEqual(token, expected);
+  })) {
+    return jsonError("Scheduler endpoint is not configured", 503);
+  }
+
+  return constantTimeEqual(bearerToken(request), expected)
+    ? null
+    : jsonError("Unauthorized", 401);
+}
+
+export function requireFollowupSchedulerToken(request: Request): NextResponse | null {
+  return requireSchedulerToken(request, "followups");
 }
 
 /**

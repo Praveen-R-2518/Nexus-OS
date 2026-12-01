@@ -21,6 +21,8 @@ export interface GmailIntakePayload {
     subject: string;
     from: string;
     to: string;
+    "auto-submitted"?: string;
+    "list-unsubscribe"?: string;
   };
 }
 
@@ -91,22 +93,44 @@ function normalizeMessageId(raw: string, fallbackId: string): string {
   return `<gmail-${fallbackId}@nexus-backfill.local>`;
 }
 
+async function gmailRateLimited(response: Response): Promise<boolean> {
+  if (response.status === 429) return true;
+  if (response.status !== 403) return false;
+  const body = await response.json().catch(() => null);
+  const errors: unknown = body?.error?.errors;
+  return Array.isArray(errors) && errors.some((error) =>
+    ["rateLimitExceeded", "userRateLimitExceeded"].includes(error?.reason));
+}
+
 export async function listGmailMessageIds(
   accessToken: string,
-  input: { afterDate: string; pageToken?: string | null; maxResults?: number },
+  input: {
+    afterDate: string;
+    beforeDate?: string;
+    pageToken?: string | null;
+    maxResults?: number;
+    signal?: AbortSignal;
+  },
   fetchFn: typeof fetch = fetch,
 ): Promise<GmailListResult> {
+  const query = input.beforeDate
+    ? `after:${Math.floor(Date.parse(input.afterDate) / 1000) - 2} before:${Math.floor(Date.parse(input.beforeDate) / 1000)} in:inbox`
+    : `after:${formatGmailAfterQuery(input.afterDate)} in:inbox`;
   const params = new URLSearchParams({
     maxResults: String(input.maxResults ?? DEFAULT_BATCH_SIZE),
-    q: `after:${formatGmailAfterQuery(input.afterDate)} in:inbox`,
+    q: query,
   });
   if (input.pageToken) params.set("pageToken", input.pageToken);
 
   const res = await fetchFn(`${GMAIL_API}/messages?${params.toString()}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    signal: input.signal,
   });
 
-  if (res.status === 429) {
+  if (input.beforeDate && input.pageToken && [400, 404].includes(res.status)) {
+    throw new Error("gmail_invalid_page");
+  }
+  if (res.status === 429 || (input.beforeDate && await gmailRateLimited(res))) {
     throw new Error("gmail_rate_limited");
   }
   if (!res.ok) {
@@ -124,12 +148,15 @@ export async function fetchGmailMessage(
   accessToken: string,
   messageId: string,
   fetchFn: typeof fetch = fetch,
+  options?: { signal?: AbortSignal; strict?: boolean },
 ): Promise<GmailMessageResponse | null> {
   const res = await fetchFn(`${GMAIL_API}/messages/${encodeURIComponent(messageId)}?format=full`, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    signal: options?.signal,
   });
 
-  if (res.status === 429) throw new Error("gmail_rate_limited");
+  if (res.status === 429 || (options?.strict && await gmailRateLimited(res))) throw new Error("gmail_rate_limited");
+  if (options?.strict && !res.ok && res.status !== 404) throw new Error("gmail_message_failed");
   if (!res.ok) return null;
 
   return (await res.json()) as GmailMessageResponse;
@@ -164,6 +191,8 @@ export function gmailMessageToIntakePayload(
       subject,
       from,
       to: destinationEmail,
+      "auto-submitted": headerValue(headers, "Auto-Submitted"),
+      "list-unsubscribe": headerValue(headers, "List-Unsubscribe"),
     },
   };
 }

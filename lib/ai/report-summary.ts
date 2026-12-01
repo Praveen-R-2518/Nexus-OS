@@ -20,6 +20,7 @@ export type ReportSummaryParams = {
   teamId?: string;
   workspaceId?: string | null;
   supabase?: SupabaseClient;
+  timeoutMs?: number;
 };
 
 export type ReportSummaryResponse = {
@@ -114,7 +115,7 @@ export async function summarizeReport(
               : JSON.stringify(params.stats, null, 2),
         },
       ],
-    });
+    }, params.timeoutMs ? { timeout: params.timeoutMs, maxRetries: 0 } : undefined);
 
     const text = completion.choices?.[0]?.message?.content?.trim();
     if (!text) throw new Error("summarizeReport: empty model response");

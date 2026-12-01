@@ -63,6 +63,7 @@ function tokenNeedsRefresh(tokenExpiry: string | null): boolean {
 
 async function refreshAccessToken(
   refreshToken: string,
+  signal?: AbortSignal,
 ): Promise<{ accessToken: string; tokenExpiry: string } | null> {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
@@ -79,6 +80,7 @@ async function refreshAccessToken(
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: body.toString(),
+      signal,
     });
     if (!res.ok) return null;
     const json = (await res.json()) as GoogleTokenResponse;
@@ -104,12 +106,13 @@ async function refreshAccessToken(
 export async function getWorkspaceGmailCredential(
   supabase: SupabaseClient,
   workspaceId: string,
+  options?: { id: string; signal?: AbortSignal },
 ): Promise<GmailCredentialResult> {
   if (!isEncryptionConfigured()) {
     return { ok: false, error: "encryption_not_configured" };
   }
 
-  const { data: row, error } = await supabase
+  let query = supabase
     .from("gmail_credentials")
     .select(
       "id, workspace_id, team_id, email_address, access_token_encrypted, refresh_token_encrypted, token_expiry",
@@ -117,10 +120,10 @@ export async function getWorkspaceGmailCredential(
     .eq("workspace_id", workspaceId)
     .eq("credential_type", "oauth")
     .eq("status", "connected")
-    .eq("sync_enabled", true)
-    .order("updated_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
+    .eq("sync_enabled", true);
+  if (options) query = query.eq("id", options.id);
+  if (options?.signal) query = query.abortSignal(options.signal);
+  const { data: row, error } = await query.order("updated_at", { ascending: false }).limit(1).maybeSingle();
 
   if (error || !row) {
     return { ok: false, error: "no_connected_credential" };
@@ -143,7 +146,7 @@ export async function getWorkspaceGmailCredential(
   let tokenExpiry = cred.token_expiry ?? "";
 
   if (tokenNeedsRefresh(cred.token_expiry)) {
-    const refreshed = await refreshAccessToken(refreshToken);
+    const refreshed = await refreshAccessToken(refreshToken, options?.signal);
     if (!refreshed) {
       await supabase
         .from("gmail_credentials")
@@ -159,7 +162,7 @@ export async function getWorkspaceGmailCredential(
       return { ok: false, error: "refresh_failed" };
     }
 
-    await supabase
+    let update = supabase
       .from("gmail_credentials")
       .update({
         access_token_encrypted: encryptedAccessToken,
@@ -167,6 +170,14 @@ export async function getWorkspaceGmailCredential(
         last_sync_error: null,
       })
       .eq("id", cred.id);
+    if (options) {
+      update = update
+        .eq("workspace_id", workspaceId)
+        .eq("email_address", cred.email_address)
+        .eq("access_token_encrypted", cred.access_token_encrypted);
+      if (options.signal) update = update.abortSignal(options.signal);
+    }
+    await update;
 
     accessToken = refreshed.accessToken;
     tokenExpiry = refreshed.tokenExpiry;

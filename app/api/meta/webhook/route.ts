@@ -1,14 +1,17 @@
 import { NextResponse } from "next/server";
-import { constantTimeEqual, rateLimit } from "@/lib/api-security";
+import { constantTimeEqual, JSON_LIMITS, rateLimit } from "@/lib/api-security";
 import { createServerClient } from "@/lib/supabase";
 import {
   markInboundEventsStatus,
   recordInboundEvents,
+  recordScopedInboundEvent,
   setInboundEventsTenant,
 } from "@/lib/inbound-events";
 import { extractMetaRoute, resolveMetaTenant } from "@/lib/meta-tenant";
 import { forwardInboundToN8n } from "@/lib/n8n-intake";
-import { extractMessages, verifyMetaSignature } from "./parse";
+import { nativeInboundChannels } from "@/lib/native-inbound/routing";
+import { wakeNativeIntake } from "@/lib/native-inbound/worker";
+import { extractMessages, MetaBodyTooLarge, readRawMetaBody, splitMetaEvents, verifyMetaSignature } from "./parse";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -52,7 +55,15 @@ export async function POST(request: Request) {
     );
   }
 
-  const rawBody = await request.text();
+  let rawBody: Buffer;
+  try {
+    rawBody = await readRawMetaBody(request, JSON_LIMITS.ingest);
+  } catch (error) {
+    const oversized = error instanceof MetaBodyTooLarge;
+    return NextResponse.json({ error: oversized ? "Request body too large" : "Invalid request body" }, {
+      status: oversized ? 413 : 400,
+    });
+  }
   const signature = request.headers.get("x-hub-signature-256");
 
   if (!verifyMetaSignature(rawBody, signature, appSecret)) {
@@ -61,9 +72,34 @@ export async function POST(request: Request) {
 
   let payload: unknown;
   try {
-    payload = JSON.parse(rawBody);
+    payload = JSON.parse(rawBody.toString("utf8"));
   } catch {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+
+  if (nativeInboundChannels().includes("facebook")) {
+    const events = splitMetaEvents(payload);
+    if (!events.length) return NextResponse.json({ status: "ignored" });
+    if (events.length > 100) return NextResponse.json({ error: "Too many events" }, { status: 413 });
+
+    const supabase = createServerClient();
+    let recorded = 0;
+    let first: { id: string; channel: typeof events[number]["platform"] } | undefined;
+    try {
+      for (const event of events) {
+        const id = await recordScopedInboundEvent(supabase, {
+          channel: event.platform, receivingAccountId: event.accountId,
+        }, { providerEventId: event.id, payload: event.payload });
+        first ??= { id, channel: event.platform };
+        recorded += 1;
+      }
+    } catch {
+      // Meta can redeliver a partially committed batch. The per-account key makes that safe.
+      console.warn("[native-meta] persistence failed", { recorded });
+      return NextResponse.json({ error: "Could not persist inbound events" }, { status: 503 });
+    }
+    if (first) await wakeNativeIntake(supabase, first.channel, first.id);
+    return NextResponse.json({ status: "received", recorded });
   }
 
   const messages = extractMessages(payload);

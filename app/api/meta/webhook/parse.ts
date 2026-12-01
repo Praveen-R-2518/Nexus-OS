@@ -17,14 +17,12 @@ export interface ExtractedMessage {
  * Behaviour is intentionally unchanged from the original webhook implementation.
  */
 export function verifyMetaSignature(
-  rawBody: string,
+  rawBody: string | Buffer,
   signatureHeader: string | null,
   appSecret: string,
 ): boolean {
   if (!signatureHeader?.startsWith("sha256=")) return false;
-  const expected = createHmac("sha256", appSecret)
-    .update(rawBody, "utf8")
-    .digest("hex");
+  const expected = createHmac("sha256", appSecret).update(rawBody).digest("hex");
   const received = signatureHeader.slice("sha256=".length);
   if (expected.length !== received.length) return false;
   try {
@@ -87,4 +85,84 @@ export function extractMessages(payload: unknown): ExtractedMessage[] {
   }
 
   return out;
+}
+
+type JsonObject = Record<string, unknown>;
+
+function asObject(value: unknown): JsonObject {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
+}
+
+function items(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function providerId(value: unknown): string {
+  return typeof value === "string" || typeof value === "number" ? String(value).trim() : "";
+}
+
+export function splitMetaEvents(payload: unknown) {
+  const root = asObject(payload);
+  const platform = root.object === "instagram" ? "instagram" : "facebook";
+  const result: Array<ExtractedMessage & { accountId: string; payload: JsonObject }> = [];
+  for (const entry of items(root.entry)) {
+    const e = asObject(entry);
+    for (const change of items(e.changes)) {
+      const c = asObject(change);
+      const value = asObject(c.value);
+      for (const raw of items(value.messages)) {
+        const message = asObject(raw);
+        const id = providerId(message.id);
+        if (!id) continue;
+        const accountId = providerId(asObject(value.metadata).phone_number_id);
+        result.push({
+          id, accountId, platform: "whatsapp",
+          payload: { object: root.object, entry: [{
+            id: e.id, changes: [{ field: c.field, value: {
+              metadata: value.metadata, messages: [message],
+              contacts: items(value.contacts).filter((contact) => asObject(contact).wa_id === message.from),
+            } }],
+          }] },
+        });
+      }
+    }
+
+    for (const item of items(e.messaging)) {
+      const event = asObject(item);
+      const message = asObject(event.message);
+      const id = providerId(message.mid);
+      if (!id || message.is_echo === true) continue;
+      const recipient = providerId(asObject(event.recipient).id);
+      const entryAccount = providerId(e.id);
+      result.push({
+        id, platform, accountId: platform === "instagram" ? recipient || entryAccount : entryAccount || recipient,
+        payload: { object: root.object, entry: [{ id: e.id, messaging: [event] }] },
+      });
+    }
+  }
+  return result;
+}
+
+export class MetaBodyTooLarge extends Error {}
+
+export async function readRawMetaBody(request: Request, limit: number): Promise<Buffer> {
+  if (Number(request.headers.get("content-length")) > limit) throw new MetaBodyTooLarge();
+  const reader = request.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) return Buffer.concat(parts, size);
+      size += value.length;
+      if (size > limit) {
+        void reader.cancel().catch(() => undefined);
+        throw new MetaBodyTooLarge();
+      }
+      parts.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }

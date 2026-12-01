@@ -307,6 +307,7 @@ async function runExplainPhase(
   let offset = 0;
 
   const jobContext = toExplainJobContext(peopleJob);
+  const scope = peopleMatchScope(job);
 
   while (true) {
     const { data: applicationRows, error: batchError } = await supabase
@@ -315,7 +316,7 @@ async function runExplainPhase(
         "id, candidate_id, stage, match_score, match_components, match_weights_used, scoring_version, data_quality, insufficient_reason, ai_explanation",
       )
       .eq("job_id", targetJobId)
-      .eq("team_id", teamId)
+      .match(scope)
       .in("data_quality", ["sufficient", "insufficient"])
       .order("id", { ascending: true })
       .range(offset, offset + MATCH_BATCH_SIZE - 1);
@@ -333,7 +334,7 @@ async function runExplainPhase(
       .select(
         'id, full_name, skills, experience_years, "current_role", headline, location, archived_at',
       )
-      .eq("team_id", teamId)
+      .match(scope)
       .in("id", candidateIds);
 
     if (candidateError) {
@@ -429,11 +430,12 @@ async function runExplainPhase(
           ? buildAiExplanationPatch(result.explanation, result.model)
           : buildAiExplanationErrorPatch(result.error, result.message, result.model);
 
+      if (!(await refreshLock(supabase, job.id, job))) throw new Error("claim_lost");
       const { error: updateError } = await supabase
         .from("candidate_jobs")
         .update(patch)
         .eq("id", row.id)
-        .eq("team_id", teamId);
+        .match(scope);
 
       if (updateError) {
         throw new Error("explain_write_failed");
@@ -458,8 +460,7 @@ async function runExplainPhase(
       });
 
       explainedThisInvocation += 1;
-      await refreshLock(supabase, job.id, job.lockedBy ?? undefined);
-      await setProgress(supabase, job.id, buildProgressSnapshot(progress));
+      await setProgress(supabase, job.id, buildProgressSnapshot(progress), job);
     }
 
     await embedApplicationSummaries(
@@ -474,37 +475,46 @@ async function runExplainPhase(
   return { progress, yielded };
 }
 
+function peopleMatchScope(job: BackgroundJob): Record<string, string> {
+  return job.workspaceId
+    ? { team_id: job.teamId, workspace_id: job.workspaceId }
+    : { team_id: job.teamId };
+}
+
 export async function handlePeopleMatch(
   supabase: SupabaseClient,
   job: BackgroundJob,
-): Promise<{ status: "completed" | "failed"; error?: string }> {
+): Promise<{ status: "completed" | "queued" | "failed"; error?: string }> {
+  const failOwned = (error: string) =>
+    fail(supabase, job.id, error, { fromStatuses: ["running"], owner: job });
   const targetJobId = parsePeopleMatchJobId(job.payload);
   if (!targetJobId) {
-    await fail(supabase, job.id, "invalid_payload");
+    await failOwned("invalid_payload");
     return { status: "failed", error: "invalid_payload" };
   }
 
   const explainOnly = isExplainOnlyPhase(job.payload);
   const teamId = job.teamId;
-
   const { data: jobRow, error: jobError } = await supabase
     .from("jobs")
     .select(
-      "id, title, required_skills, preferred_skills, experience_min_years, experience_max_years, seniority, location, remote_policy, scoring_weights, scoring_weights_version",
+      "id, workspace_id, title, required_skills, preferred_skills, experience_min_years, experience_max_years, seniority, location, remote_policy, scoring_weights, scoring_weights_version",
     )
     .eq("id", targetJobId)
-    .eq("team_id", teamId)
+    .match(peopleMatchScope(job))
     .maybeSingle();
 
   if (jobError || !jobRow) {
-    await fail(supabase, job.id, "job_not_found");
+    await failOwned("job_not_found");
     return { status: "failed", error: "job_not_found" };
   }
 
   const peopleJob = jobRow as JobScoreRow;
+  const scopedJob = { ...job, workspaceId: job.workspaceId ?? jobRow.workspace_id };
+  const scope = peopleMatchScope(scopedJob);
   const weights = parseStoredWeights(peopleJob.scoring_weights);
   if (!weights) {
-    await fail(supabase, job.id, "invalid_weights");
+    await failOwned("invalid_weights");
     return { status: "failed", error: "invalid_weights" };
   }
 
@@ -517,10 +527,10 @@ export async function handlePeopleMatch(
     .from("candidate_jobs")
     .select("id")
     .eq("job_id", targetJobId)
-    .eq("team_id", teamId);
+    .match(scope);
 
   if (countError) {
-    await fail(supabase, job.id, "match_write_failed");
+    await failOwned("match_write_failed");
     return { status: "failed", error: "match_write_failed" };
   }
 
@@ -537,16 +547,17 @@ export async function handlePeopleMatch(
     let offset = 0;
 
     while (true) {
+      if (!(await refreshLock(supabase, job.id, job))) return { status: "failed", error: "claim_lost" };
       const { data: applicationRows, error: batchError } = await supabase
         .from("candidate_jobs")
         .select("id, candidate_id, stage")
         .eq("job_id", targetJobId)
-        .eq("team_id", teamId)
+        .match(scope)
         .order("id", { ascending: true })
         .range(offset, offset + MATCH_BATCH_SIZE - 1);
 
       if (batchError) {
-        await fail(supabase, job.id, "match_write_failed");
+        await failOwned("match_write_failed");
         return { status: "failed", error: "match_write_failed" };
       }
 
@@ -559,11 +570,11 @@ export async function handlePeopleMatch(
         .select(
           'id, full_name, skills, experience_years, "current_role", headline, location, archived_at',
         )
-        .eq("team_id", teamId)
-        .in("id", candidateIds);
+        .match(scope)
+      .in("id", candidateIds);
 
       if (candidateError) {
-        await fail(supabase, job.id, "match_write_failed");
+        await failOwned("match_write_failed");
         return { status: "failed", error: "match_write_failed" };
       }
 
@@ -598,10 +609,10 @@ export async function handlePeopleMatch(
           .from("candidate_jobs")
           .update(patch)
           .eq("id", row.id)
-          .eq("team_id", teamId);
+          .match(scope);
 
         if (updateError) {
-          await fail(supabase, job.id, "match_write_failed");
+          await failOwned("match_write_failed");
           return { status: "failed", error: "match_write_failed" };
         }
 
@@ -624,7 +635,7 @@ export async function handlePeopleMatch(
       }
 
       await embedApplicationSummaries(
-        { supabase, teamId, workspaceId: job.workspaceId },
+        { supabase, teamId, workspaceId: scopedJob.workspaceId },
         pendingEmbeds,
       );
 
@@ -636,8 +647,7 @@ export async function handlePeopleMatch(
         skipped,
         total,
       };
-      await refreshLock(supabase, job.id, job.lockedBy ?? undefined);
-      await setProgress(supabase, job.id, buildProgressSnapshot(progress));
+      await setProgress(supabase, job.id, buildProgressSnapshot(progress), job);
 
       if (rows.length < MATCH_BATCH_SIZE) break;
       offset += MATCH_BATCH_SIZE;
@@ -648,14 +658,14 @@ export async function handlePeopleMatch(
   try {
     explainOutcome = await runExplainPhase(
       supabase,
-      job,
+      scopedJob,
       targetJobId,
       teamId,
       peopleJob,
       progress,
     );
   } catch {
-    await fail(supabase, job.id, "explain_write_failed");
+    await failOwned("explain_write_failed");
     return { status: "failed", error: "explain_write_failed" };
   }
 
@@ -668,17 +678,20 @@ export async function handlePeopleMatch(
       teamId,
       targetJobId,
       buildProgressSnapshot(finalProgress),
+      job,
     );
     return requeued
-      ? { status: "completed" }
+      ? { status: "queued" }
       : { status: "failed", error: "requeue_failed" };
   }
+
+  if (!(await refreshLock(supabase, job.id, job))) return { status: "failed", error: "claim_lost" };
 
   const audit = await writeSystemAuditEvent(
     {
       supabase,
       teamId,
-      workspaceId: job.workspaceId,
+      workspaceId: scopedJob.workspaceId,
     },
     {
       domain: "people",
@@ -702,10 +715,10 @@ export async function handlePeopleMatch(
   );
 
   if (!audit.ok) {
-    await fail(supabase, job.id, "audit_failed");
+    await failOwned("audit_failed");
     return { status: "failed", error: "audit_failed" };
   }
 
-  const ok = await complete(supabase, job.id, buildProgressSnapshot(finalProgress));
+  const ok = await complete(supabase, job.id, buildProgressSnapshot(finalProgress), job);
   return ok ? { status: "completed" } : { status: "failed", error: "complete_failed" };
 }

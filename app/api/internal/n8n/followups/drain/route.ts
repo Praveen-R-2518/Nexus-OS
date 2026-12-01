@@ -1,12 +1,10 @@
-import { NextResponse } from "next/server";
 import {
   JSON_LIMITS,
   rateLimitDurable,
   readJsonObjectWithLimit,
   requireN8nBootstrapToken,
 } from "@/lib/api-security";
-import { drainDueFollowups } from "@/lib/followups/drain";
-import { createServerClient } from "@/lib/supabase";
+import { FOLLOWUP_DRAIN_BUDGET_MS, respondToFollowupDrain } from "@/lib/followups/http";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 120;
@@ -18,6 +16,7 @@ export const maxDuration = 120;
  * Bootstrap/ingest token. Empty body is allowed.
  */
 export async function POST(request: Request) {
+  const deadline = Date.now() + FOLLOWUP_DRAIN_BUDGET_MS;
   const limited = await rateLimitDurable(
     request,
     "api:internal:n8n:followups-drain",
@@ -38,24 +37,5 @@ export async function POST(request: Request) {
     limit = parsed.body.limit;
   }
 
-  let supabase;
-  try {
-    supabase = createServerClient();
-  } catch {
-    return NextResponse.json(
-      { success: false, error: "Server configuration error" },
-      { status: 500 },
-    );
-  }
-
-  try {
-    const result = await drainDueFollowups(supabase, { limit });
-    return NextResponse.json({ success: true, ...result }, { status: 200 });
-  } catch (err) {
-    console.error("[internal n8n followups/drain]", err instanceof Error ? err.message : err);
-    return NextResponse.json(
-      { success: false, error: "Failed to drain follow-ups" },
-      { status: 502 },
-    );
-  }
+  return respondToFollowupDrain({ limit, deadline, legacy: true });
 }

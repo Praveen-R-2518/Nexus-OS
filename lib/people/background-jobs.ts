@@ -43,6 +43,8 @@ export const MAX_BACKGROUND_JOB_ATTEMPTS = 8;
 export const DEFAULT_CLAIM_LIMIT = 5;
 export const MAX_CLAIM_LIMIT = 20;
 export const DEFAULT_LOCK_TTL_SECONDS = 120;
+// Longer than the 300-second host limit for either worker endpoint.
+export const PEOPLE_WORKER_LOCK_TTL_SECONDS = 360;
 
 const TABLE = "background_jobs";
 
@@ -202,6 +204,7 @@ export async function claim(
     limit?: number;
     lockedBy?: string;
     lockTtlSeconds?: number;
+    kind?: BackgroundJobKind;
   },
 ): Promise<BackgroundJob[]> {
   const rawLimit = input?.limit ?? DEFAULT_CLAIM_LIMIT;
@@ -209,20 +212,33 @@ export async function claim(
   const lockedBy = input?.lockedBy?.trim() || "people-worker";
   const lockTtlSeconds = input?.lockTtlSeconds ?? DEFAULT_LOCK_TTL_SECONDS;
 
-  const { data, error } = await supabase.rpc("claim_background_jobs", {
+  const rpcName = input?.kind ? "claim_background_jobs_by_kind" : "claim_background_jobs";
+  const { data, error } = await supabase.rpc(rpcName, {
     p_limit: limit,
     p_locked_by: lockedBy,
     p_lock_ttl_seconds: lockTtlSeconds,
+    ...(input?.kind ? { p_kind: input.kind } : {}),
   });
 
+  if (error && input?.kind) throw new Error("Background job claim failed");
   if (error || !data) return [];
   return (data as Record<string, unknown>[]).map(rowToJob);
+}
+
+type JobOwner = Pick<BackgroundJob, "teamId" | "lockedBy">;
+
+function jobOwnerFilter(owner?: JobOwner): Record<string, string> {
+  if (!owner) return {};
+  return owner.lockedBy
+    ? { team_id: owner.teamId, locked_by: owner.lockedBy }
+    : { team_id: owner.teamId };
 }
 
 export async function complete(
   supabase: SupabaseClient,
   jobId: string,
   progress: Record<string, unknown>,
+  owner?: JobOwner,
 ): Promise<boolean> {
   const { data, error } = await supabase
     .from(TABLE)
@@ -234,6 +250,7 @@ export async function complete(
       locked_by: null,
     })
     .eq("id", jobId)
+    .match(jobOwnerFilter(owner))
     .eq("status", "running")
     .select("id")
     .maybeSingle();
@@ -245,7 +262,7 @@ export async function fail(
   supabase: SupabaseClient,
   jobId: string,
   errorMessage: string,
-  opts?: { fromStatuses?: BackgroundJobStatus[] },
+  opts?: { fromStatuses?: BackgroundJobStatus[]; owner?: JobOwner },
 ): Promise<boolean> {
   const fromStatuses = opts?.fromStatuses ?? ["running", "queued"];
   const { data, error } = await supabase
@@ -257,6 +274,7 @@ export async function fail(
       locked_by: null,
     })
     .eq("id", jobId)
+    .match(jobOwnerFilter(opts?.owner))
     .in("status", fromStatuses)
     .select("id")
     .maybeSingle();
@@ -286,15 +304,15 @@ export async function cancel(
 export async function refreshLock(
   supabase: SupabaseClient,
   jobId: string,
-  lockedBy?: string,
+  owner: JobOwner,
 ): Promise<boolean> {
   const { data, error } = await supabase
     .from(TABLE)
     .update({
       locked_at: new Date().toISOString(),
-      locked_by: lockedBy?.trim() || "people-worker",
     })
     .eq("id", jobId)
+    .match(jobOwnerFilter(owner))
     .eq("status", "running")
     .select("id")
     .maybeSingle();
@@ -306,11 +324,13 @@ export async function setProgress(
   supabase: SupabaseClient,
   jobId: string,
   progress: Record<string, unknown>,
+  owner?: JobOwner,
 ): Promise<boolean> {
   const { data, error } = await supabase
     .from(TABLE)
     .update({ progress })
     .eq("id", jobId)
+    .match(jobOwnerFilter(owner))
     .eq("status", "running")
     .select("id")
     .maybeSingle();
@@ -325,6 +345,7 @@ export async function requeueExplainContinuation(
   teamId: string,
   peopleJobId: string,
   progress: Record<string, unknown>,
+  owner?: JobOwner,
 ): Promise<boolean> {
   const { data, error } = await supabase
     .from(TABLE)
@@ -339,6 +360,7 @@ export async function requeueExplainContinuation(
       payload: { job_id: peopleJobId, phase: "explain" },
     })
     .eq("id", jobId)
+    .match(jobOwnerFilter(owner))
     .eq("team_id", teamId)
     .eq("status", "running")
     .select("id")
@@ -352,7 +374,7 @@ export async function dispatchBackgroundJob(
   job: BackgroundJob,
 ): Promise<{ status: BackgroundJobStatus; error?: string }> {
   if (job.attempts > MAX_BACKGROUND_JOB_ATTEMPTS) {
-    await fail(supabase, job.id, "max_attempts_exceeded");
+    await fail(supabase, job.id, "max_attempts_exceeded", { owner: job });
     return { status: "failed", error: "max_attempts_exceeded" };
   }
 
@@ -360,13 +382,13 @@ export async function dispatchBackgroundJob(
     return handlePeopleMatch(supabase, job);
   }
 
-  await fail(supabase, job.id, "unknown_kind");
+  await fail(supabase, job.id, "unknown_kind", { owner: job });
   return { status: "failed", error: "unknown_kind" };
 }
 
 export async function runBackgroundJobBatch(
   supabase: SupabaseClient,
-  input?: { limit?: number; lockedBy?: string },
+  input?: Parameters<typeof claim>[1],
 ): Promise<{
   claimed: number;
   completed: number;
@@ -392,7 +414,7 @@ export async function runBackgroundJobBatch(
       error: outcome.error,
     });
     if (outcome.status === "completed") completed += 1;
-    else failed += 1;
+    if (outcome.status === "failed") failed += 1;
   }
 
   return { claimed: claimedJobs.length, completed, failed, jobs: results };
