@@ -51,13 +51,13 @@ function resetJobs(): void {
   idSeq = 0;
 }
 
-function isClaimable(row: Row): boolean {
-  if (row.status === "queued") return true;
+function isClaimable(row: Row, lockTtlSeconds: number): boolean {
+  if (row.status === "queued") return !row.run_after || Date.parse(String(row.run_after)) <= Date.now();
   if (row.status !== "running") return false;
   const lockedAt = row.locked_at;
   if (typeof lockedAt !== "string") return false;
   const ageMs = Date.now() - new Date(lockedAt).getTime();
-  return ageMs > 120_000;
+  return ageMs > lockTtlSeconds * 1000;
 }
 
 function makeServiceClient() {
@@ -132,6 +132,10 @@ function makeServiceClient() {
           updatePatch = { ...patch };
           return chain;
         },
+        match(values: Row) {
+          filters.push((row) => Object.entries(values).every(([key, value]) => row[key] === value));
+          return chain;
+        },
         eq(col: string, val: unknown) {
           filters.push((r) => r[col] === val);
           return chain;
@@ -170,13 +174,14 @@ function makeServiceClient() {
       return chain;
     },
     rpc(name: string, params: Record<string, unknown>) {
-      if (name !== "claim_background_jobs") {
+      if (name !== "claim_background_jobs" && name !== "claim_background_jobs_by_kind") {
         return Promise.resolve({ data: null, error: { message: `unknown rpc ${name}` } });
       }
       const limit = Math.max(Number(params.p_limit) || 1, 1);
       const lockedBy = String(params.p_locked_by ?? "people-worker");
       const claimable = backgroundJobsTable
-        .filter(isClaimable)
+        .filter((row) => !params.p_kind || row.kind === params.p_kind)
+        .filter((row) => isClaimable(row, Number(params.p_lock_ttl_seconds)))
         .sort((a, b) =>
           String(a.created_at).localeCompare(String(b.created_at)),
         )
@@ -350,6 +355,7 @@ check("migration defines claim_background_jobs with skip locked and service_role
       workspace_id: WORKSPACE_ID,
       kind: "people.unknown",
       status: "running",
+      locked_by: "test",
       payload: {},
       progress: {},
       attempts: 1,
@@ -525,6 +531,39 @@ check("migration defines claim_background_jobs with skip locked and service_role
     assert(batch.claimed === 2, "claimed 2");
     assert(batch.failed === 2, "failed 2 without job rows");
     assert(batch.completed === 0, "completed 0");
+  });
+
+
+  const schedulerToken = "people-scheduler-test-token";
+  process.env.PEOPLE_MATCH_SCHEDULER_TOKEN = schedulerToken;
+  process.env.DAILY_REPORT_SCHEDULER_TOKEN = "daily-scheduler-test-token";
+  const { POST: scheduler } = await import("@/app/api/internal/scheduler/people-matching/route");
+  const tick = (token: string) => scheduler(new Request(
+    "https://app.test/api/internal/scheduler/people-matching",
+    { method: "POST", headers: { authorization: `Bearer ${token}` } },
+  ));
+
+  await asyncCheck("People scheduler only accepts its own credential and job kind", async () => {
+    resetJobs();
+    await enqueue(tenantCtx, { kind: "unrelated", payload: {} });
+    assert((await tick(TOKEN)).status === 401, "legacy credential rejected");
+    assert((await tick(process.env.DAILY_REPORT_SCHEDULER_TOKEN!)).status === 401, "other credential rejected");
+    const response = await tick(schedulerToken);
+    assert(response.status === 200 && (await response.json()).claimed === 0, "empty People queue");
+    assert(backgroundJobsTable[0].status === "queued", "other job remains queued");
+  });
+
+  await asyncCheck("concurrent People ticks recover one stale job and report its failure", async () => {
+    resetJobs();
+    await enqueuePeopleMatchJob(tenantCtx, JOB_ID);
+    Object.assign(backgroundJobsTable[0], {
+      status: "running", locked_at: new Date(Date.now() - 420_000).toISOString(), attempts: 1,
+    });
+    const responses = await Promise.all([tick(schedulerToken), tick(schedulerToken)]);
+    const claims = await Promise.all(responses.map((response) => response.json()));
+    assert(claims[0].claimed + claims[1].claimed === 1, "only one stale claim recovered");
+    assert(responses.some((response) => response.status === 502), "job failure is visible");
+    assert(backgroundJobsTable[0].attempts === 2, "claimed once");
   });
 
   console.log(`\npeople-background-jobs: ${passed} checks passed`);

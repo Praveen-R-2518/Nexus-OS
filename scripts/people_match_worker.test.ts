@@ -253,6 +253,10 @@ function makeServiceClient() {
           isDelete = true;
           return chain;
         },
+        match(values: Row) {
+          filters.push((row) => Object.entries(values).every(([key, value]) => row[key] === value));
+          return chain;
+        },
         eq(col: string, val: unknown) {
           filters.push((r) => r[col] === val);
           return chain;
@@ -811,6 +815,22 @@ const scoringVersionSql = readFileSync(
     assert(explanation.error === "ai_not_configured", "ai_not_configured error");
 
     process.env.AI_PROVIDER = prevProvider ?? "mock";
+  });
+
+  await check("handlePeopleMatch excludes a candidate and application from another workspace", async () => {
+    resetTables();
+    seedJob();
+    const otherWorkspace = "a9c25d10-a48c-41e9-adf1-010e7a250758";
+    seedCandidate({ workspace_id: otherWorkspace });
+    const visibleApplication = seedCandidateJob();
+    const otherApplication = seedCandidateJob({ id: "other-app", workspace_id: otherWorkspace });
+    const result = await handlePeopleMatch(
+      makeServiceClient() as unknown as Parameters<typeof handlePeopleMatch>[0],
+      backgroundJobFromRow(seedBackgroundJob()),
+    );
+    assert(result.status === "completed", "worker can complete with the inaccessible candidate");
+    assert(visibleApplication.match_score === null, "cross-workspace candidate was not read");
+    assert(otherApplication.match_score === null, "cross-workspace application was not written");
   });
 
   console.log(`\npeople-match-worker: ${passed} checks passed`);

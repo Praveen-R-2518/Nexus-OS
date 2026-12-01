@@ -350,17 +350,37 @@ function bearerToken(request: Request): string {
   return header.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? "";
 }
 
-/** Authenticates the Cron follow-up drain with its own deployment secret. */
-export function requireFollowupSchedulerToken(request: Request): NextResponse | null {
-  const expected = process.env.FOLLOWUP_SCHEDULER_TOKEN?.trim();
-  if (!expected || [process.env.N8N_BOOTSTRAP_TOKEN, process.env.N8N_INGEST_TOKEN]
-    .some((token) => token && constantTimeEqual(token.trim(), expected))) {
-    return jsonError("Follow-up scheduler endpoint is not configured", 503);
+const schedulerTokens = {
+  followups: "FOLLOWUP_SCHEDULER_TOKEN",
+  peopleMatching: "PEOPLE_MATCH_SCHEDULER_TOKEN",
+  dailyReports: "DAILY_REPORT_SCHEDULER_TOKEN",
+} as const;
+
+export function requireSchedulerToken(
+  request: Request,
+  job: keyof typeof schedulerTokens,
+): NextResponse | null {
+  const variable = schedulerTokens[job];
+  const expected = process.env[variable]?.trim();
+  const otherVariables = [
+    ...Object.values(schedulerTokens).filter((name) => name !== variable),
+    "N8N_BOOTSTRAP_TOKEN",
+    "N8N_INGEST_TOKEN",
+  ];
+  if (!expected || otherVariables.some((name) => {
+    const token = process.env[name]?.trim();
+    return token && constantTimeEqual(token, expected);
+  })) {
+    return jsonError("Scheduler endpoint is not configured", 503);
   }
 
   return constantTimeEqual(bearerToken(request), expected)
     ? null
     : jsonError("Unauthorized", 401);
+}
+
+export function requireFollowupSchedulerToken(request: Request): NextResponse | null {
+  return requireSchedulerToken(request, "followups");
 }
 
 /**

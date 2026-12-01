@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import {
   JSON_LIMITS,
+  jsonError,
   rateLimitDurable,
   readJsonObjectWithLimit,
   requireN8nBootstrapToken,
@@ -37,6 +38,7 @@ export async function POST(request: Request) {
     const parsed = await readJsonObjectWithLimit(request, JSON_LIMITS.small);
     if (!parsed.ok) return parsed.response;
     teamId = parseWorkspaceId(parsed.body.team_id);
+    if (parsed.body.team_id != null && !teamId) return jsonError("Invalid team_id", 400);
   }
 
   let supabase;

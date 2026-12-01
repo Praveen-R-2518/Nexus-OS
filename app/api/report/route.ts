@@ -1,8 +1,11 @@
 import { NextResponse } from "next/server";
-import { requireApiTenantContext } from "@/lib/api-security";
+import { rateLimitDurable, requireApiTenantContext } from "@/lib/api-security";
+import { runDailyBuyBackReports } from "@/lib/reports/daily-buyback";
+import { createServerClient } from "@/lib/supabase";
 import type { DailyReport } from "@/types";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 120;
 
 type DailyReportRow = {
   id: string;
@@ -66,4 +69,22 @@ export async function GET() {
     report,
     generated_at: report.created_at,
   });
+}
+
+
+export async function POST(request: Request) {
+  const tenant = await requireApiTenantContext();
+  if (!tenant.ok) return tenant.response;
+
+  const limited = await rateLimitDurable(request, "api:report:generate", 3, 60 * 60_000, {
+    key: tenant.teamId,
+  });
+  if (limited) return limited;
+
+  try {
+    const result = await runDailyBuyBackReports(createServerClient(), { teamId: tenant.teamId });
+    return NextResponse.json(result, { status: result.failed ? 502 : 200 });
+  } catch {
+    return NextResponse.json({ error: "Failed to build daily report" }, { status: 502 });
+  }
 }

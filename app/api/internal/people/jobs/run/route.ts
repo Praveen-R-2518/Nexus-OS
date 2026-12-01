@@ -9,6 +9,7 @@ import {
 import {
   MAX_CLAIM_LIMIT,
   runBackgroundJobBatch,
+  PEOPLE_WORKER_LOCK_TTL_SECONDS,
 } from "@/lib/people/background-jobs";
 import { createServerClient } from "@/lib/supabase";
 
@@ -23,7 +24,7 @@ export const dynamic = "force-dynamic";
  * fills advisory `ai_explanation` via `lib/ai/people-explain.ts` without rewriting scores.
  * n8n/cron should only POST this route — do not compute match scores or call OpenAI in n8n.
  *
- * Scheduling (human): configure an n8n schedule or Vercel cron to POST this route with
+ * Legacy scheduling: n8n can POST this route with
  * `Authorization: Bearer <N8N_BOOTSTRAP_TOKEN>` (legacy `N8N_INGEST_TOKEN` accepted during
  * migration).
  */
@@ -60,7 +61,11 @@ export async function POST(request: Request) {
     );
   }
 
-  const batch = await runBackgroundJobBatch(supabase, { limit });
+  const batch = await runBackgroundJobBatch(supabase, {
+    limit,
+    lockedBy: crypto.randomUUID(),
+    lockTtlSeconds: PEOPLE_WORKER_LOCK_TTL_SECONDS,
+  });
   if (batch.claimed === 0) {
     return NextResponse.json({ success: true, claimed: false }, { status: 200 });
   }

@@ -1,0 +1,82 @@
+-- Installing the functions does not create or activate any Cron jobs.
+create schema if not exists private;
+
+create function private.workflow_scheduler_config(p_job text)
+returns table (destination text, token text)
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_prefix text;
+begin
+  case p_job
+    when 'people-matching' then v_prefix := 'nexus_people_match_scheduler';
+    when 'daily-report' then v_prefix := 'nexus_daily_report_scheduler';
+    else raise exception 'Unknown workflow scheduler';
+  end case;
+
+  select trim(decrypted_secret) into strict destination
+    from vault.decrypted_secrets where name = v_prefix || '_url';
+  select trim(decrypted_secret) into strict token
+    from vault.decrypted_secrets where name = v_prefix || '_token';
+
+  if destination is null
+    or destination !~ '^https://[a-zA-Z0-9.-]+/api/internal/scheduler/[a-z-]+$'
+    or split_part(destination, '/', 7) <> p_job
+    or token is null or token !~ '^[A-Za-z0-9_-]{32,}$' then
+    raise exception 'Workflow scheduler Vault configuration is invalid';
+  end if;
+  return next;
+exception
+  when no_data_found or too_many_rows then
+    raise exception 'Workflow scheduler Vault configuration is missing or ambiguous';
+end;
+$$;
+
+create function private.dispatch_workflow_scheduler(p_job text)
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_config record;
+  v_request_id bigint;
+  v_colombo timestamp := statement_timestamp() at time zone 'Asia/Colombo';
+  v_latest_date date;
+  v_timeout integer;
+begin
+  case p_job
+    when 'people-matching' then
+      if not exists (
+        select 1 from public.background_jobs j
+        where j.kind = 'people.match' and (
+          (j.status = 'queued' and j.run_after <= statement_timestamp())
+          or (j.status = 'running' and j.locked_at < statement_timestamp() - interval '6 minutes')
+        )
+      ) then return; end if;
+      v_timeout := 300000;
+    when 'daily-report' then
+      v_latest_date := v_colombo::date;
+      if v_colombo::time < time '08:00' then v_latest_date := v_latest_date - 1; end if;
+      if not exists (select 1 from public.pending_daily_reports(v_latest_date)) then return; end if;
+      v_timeout := 120000;
+    else raise exception 'Unknown workflow scheduler';
+  end case;
+
+  select * into v_config from private.workflow_scheduler_config(p_job);
+  v_request_id := net.http_post(
+    url := v_config.destination,
+    body := '{}'::jsonb,
+    headers := jsonb_build_object(
+      'Content-Type', 'application/json', 'Authorization', 'Bearer ' || v_config.token
+    ),
+    timeout_milliseconds := v_timeout
+  );
+  raise log 'nexus-% pid=% request_id=%', p_job, pg_backend_pid(), v_request_id;
+end;
+$$;
+
+revoke all on function private.workflow_scheduler_config(text),
+  private.dispatch_workflow_scheduler(text) from public, anon, authenticated, service_role;
