@@ -44,6 +44,10 @@ export async function upsertSocialCredential(
     access_token_encrypted: accessTokenEncrypted,
     refresh_token_encrypted: refreshTokenEncrypted,
     token_expires_at: input.tokenExpiresAt ?? null,
+    ...(input.publishingIdentity ? {
+      publishing_account_id: input.publishingIdentity.accountId,
+      publishing_page_id: input.publishingIdentity.pageId,
+    } : {}),
     access_token: null,
     refresh_token: null,
     updated_at: now,

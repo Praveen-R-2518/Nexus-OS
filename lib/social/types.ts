@@ -20,4 +20,5 @@ export interface SocialCredentialUpsertInput {
   accessToken: string;
   refreshToken?: string | null;
   tokenExpiresAt?: string | null;
+  publishingIdentity?: { accountId: string; pageId: string | null };
 }

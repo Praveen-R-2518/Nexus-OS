@@ -4,7 +4,7 @@
    config this repo doesn't set, so plain <img> is intentional here. */
 /* eslint-disable @next/next/no-img-element */
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { ArrowLeft, ImagePlus, Pencil, RefreshCw, Sparkles } from "lucide-react";
 import { Spinner } from "@/components/ui/Spinner";
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser";
@@ -45,14 +45,17 @@ export function CreateWithAiPath({ orgId, notify, onDone }: CreateWithAiPathProp
   const [error, setError] = useState<string | null>(null);
   const [gen, setGen] = useState<CurrentGen | null>(null);
   const [accepted, setAccepted] = useState(false);
+  const imageRequest = useRef(false);
 
   async function runGenerate(parentGenerationId: string | null) {
+    if (imageRequest.current) return;
     const text = prompt.trim();
     if (!text) {
       setError("Describe the image you want to generate.");
       return;
     }
     setError(null);
+    imageRequest.current = true;
     setGenerating(true);
     try {
       const result = await generatePostImage({
@@ -63,13 +66,14 @@ export function CreateWithAiPath({ orgId, notify, onDone }: CreateWithAiPathProp
       setGen({
         id: result.generation_id,
         imagePath: result.image_path,
-        signedUrl: result.signed_url,
+        signedUrl: result.signed_url ?? await signStoragePath(supabase, POST_MEDIA_BUCKET, result.image_path),
         prompt: result.enhanced_prompt || text,
         parentId: parentGenerationId,
       });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Image generation failed.");
     } finally {
+      imageRequest.current = false;
       setGenerating(false);
     }
   }
@@ -101,11 +105,12 @@ export function CreateWithAiPath({ orgId, notify, onDone }: CreateWithAiPathProp
   }
 
   async function edit() {
-    if (!gen) return;
+    if (!gen || imageRequest.current) return;
     const instruction = window.prompt(
       "Describe the change you want to make to this image:",
     );
     if (!instruction?.trim()) return;
+    imageRequest.current = true;
     setEditBusy(true);
     setError(null);
     try {
@@ -113,13 +118,14 @@ export function CreateWithAiPath({ orgId, notify, onDone }: CreateWithAiPathProp
       setGen({
         id: result.generation_id,
         imagePath: result.image_path,
-        signedUrl: result.signed_url,
+        signedUrl: result.signed_url ?? await signStoragePath(supabase, POST_MEDIA_BUCKET, result.image_path),
         prompt: result.enhanced_prompt || instruction.trim(),
         parentId: gen.id,
       });
     } catch (e) {
       notify(e instanceof Error ? e.message : "Image edit failed.");
     } finally {
+      imageRequest.current = false;
       setEditBusy(false);
     }
   }

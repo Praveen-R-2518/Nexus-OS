@@ -41,6 +41,7 @@
     "test:social-posts": "tsx scripts/social_posts_unit.test.ts",
     "test:social-post-route": "tsx scripts/social_post_route.test.ts",
     "test:followups-drain": "node --import tsx scripts/followups_drain.test.ts",
+    "test:native-social": "node --import tsx scripts/native_social.test.ts",
     "test:native-delivery": "node --import tsx scripts/native_delivery.test.ts",
     "test:daily-report": "tsx scripts/daily_report_route.test.ts",
     "test:social-oauth-state": "tsx scripts/social_oauth_state.test.ts",

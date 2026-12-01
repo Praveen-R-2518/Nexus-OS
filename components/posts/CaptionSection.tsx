@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { CalendarClock, Save, Send, Sparkles, Wand2 } from "lucide-react";
@@ -54,6 +54,7 @@ export function CaptionSection({
   const [captions, setCaptions] = useState<PostCaptions | null>(null);
   const [activeTab, setActiveTab] = useState<Platform>("instagram");
   const [busy, setBusy] = useState<Busy>(null);
+  const captionRequest = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<null | "schedule" | "upload">(null);
 
@@ -93,6 +94,8 @@ export function CaptionSection({
   }
 
   async function runAi(kind: "vision" | "enhance" | "variants") {
+    if (captionRequest.current) return;
+    captionRequest.current = true;
     setError(null);
     setBusy(kind);
     try {
@@ -126,6 +129,7 @@ export function CaptionSection({
     } catch (e) {
       notify(e instanceof Error ? e.message : "AI request failed.");
     } finally {
+      captionRequest.current = false;
       setBusy(null);
     }
   }

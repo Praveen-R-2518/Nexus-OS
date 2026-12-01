@@ -8,7 +8,7 @@ BEGIN
 END
 $$;
 create schema private;
-grant usage on schema private to service_role;
+grant usage on schema private to service_role, authenticated;
 create table public.organizations (id uuid primary key);
 create table public.teams (id uuid primary key, organization_id uuid references public.organizations, owner_id uuid);
 create table public.workspaces (id uuid primary key, team_id uuid references public.teams);
@@ -61,15 +61,18 @@ create table public.social_posts (
 );
 create table public.social_credentials (
   id uuid primary key, organization_id uuid references public.organizations, platform text, access_token text,
-  refresh_token text, access_token_encrypted text, refresh_token_encrypted text, unique(organization_id,platform)
+  refresh_token text, access_token_encrypted text, refresh_token_encrypted text, token_expires_at timestamptz, unique(organization_id,platform)
 );
 grant select, insert, update, delete on all tables in schema public to service_role;
 grant select, update, delete on public.reply_drafts, public.social_posts to authenticated;
 
 create schema storage;
-grant usage on schema storage to service_role;
+grant usage on schema storage to service_role, authenticated;
 create table storage.objects (
   id uuid primary key, bucket_id text, name text, version text, updated_at timestamptz default now(), metadata jsonb,
   unique (bucket_id,name)
 );
-grant select on storage.objects to service_role;
+alter table storage.objects enable row level security;
+grant select,update on storage.objects to service_role;
+grant select,update,delete on storage.objects to authenticated;
+create policy fixture_storage_access on storage.objects to authenticated using (true);

@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { rateLimit, requireApiOrgContext } from "@/lib/api-security";
+import { publicationProviderEnabled, resolvePublishingIdentity, type PublishingIdentity } from "@/lib/social/publication-provider";
+import { createServerClient } from "@/lib/supabase";
 import { upsertSocialCredential } from "@/lib/social/credentials";
 import {
   decodeState,
@@ -111,7 +113,7 @@ export async function GET(request: Request) {
 
   // Bind the callback to the logged-in owner of the state's org.
   const org = await requireApiOrgContext();
-  if (!org.ok || org.organizationId !== state.organization_id) {
+  if (!org.ok || org.organizationId !== state.organization_id || org.user.id !== state.user_id) {
     return settingsRedirect("error", state.platform);
   }
 
@@ -126,12 +128,22 @@ export async function GET(request: Request) {
   const tokens = await exchangeCode(state.platform, code, verifier);
   if (!tokens) return settingsRedirect("error", state.platform);
 
-  const result = await upsertSocialCredential(org.supabase, {
+  let publishingIdentity: PublishingIdentity | undefined;
+  if (publicationProviderEnabled(state.platform)) {
+    try {
+      const identity = await resolvePublishingIdentity(state.platform, tokens.accessToken, AbortSignal.timeout(8_000));
+      publishingIdentity = { accountId: identity.accountId, pageId: identity.pageId };
+    } catch {
+      return settingsRedirect("error", state.platform);
+    }
+  }
+  const result = await upsertSocialCredential(publishingIdentity ? createServerClient() : org.supabase, {
     organizationId: org.organizationId,
     platform: state.platform,
     accessToken: tokens.accessToken,
     refreshToken: tokens.refreshToken,
     tokenExpiresAt: tokens.expiresAt,
+    publishingIdentity,
   });
   if (!result.ok) return settingsRedirect("error", state.platform);
 

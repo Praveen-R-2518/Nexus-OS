@@ -3,19 +3,14 @@
 import { authenticatedFetch } from "@/lib/auth/authenticated-fetch";
 import type { Platform, PostCaptions } from "./types";
 
-/**
- * Client for the Post unit's server AI + publish routes (`app/api/posts/*`).
- *
- * Every call resolves the caller's organization_id server-side. AI runs in-app on
- * OpenAI, gated only on `OPENAI_API_KEY`; publishing is proxied to n8n (WF8b). When
- * a capability's key/webhook is unset the route returns a 503 whose message is
- * surfaced verbatim — nothing here is stubbed.
- */
-
-async function postJson<T>(url: string, body: unknown): Promise<T> {
+/** Authenticated client for creative and publishing routes. */
+async function postJson<T>(url: string, body: unknown, creative = true): Promise<T> {
   const res = await authenticatedFetch(url, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      ...(creative ? { "idempotency-key": globalThis.crypto.randomUUID() } : {}),
+    },
     body: JSON.stringify(body),
   });
   if (!res.ok) {
@@ -87,9 +82,9 @@ export async function editImage(input: {
   return postJson("/api/posts/edit-image", input);
 }
 
-/** Publish a post now (triggers WF8b). Returns the transient publishing state. */
+/** Publish a post now. Returns the transient publishing state. */
 export async function publishPost(input: {
   postId: string;
 }): Promise<{ ok: true; status: "publishing" }> {
-  return postJson("/api/posts/publish", input);
+  return postJson("/api/posts/publish", input, false);
 }

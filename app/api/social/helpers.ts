@@ -1,5 +1,7 @@
 import "server-only";
 
+import { publicationProviderEnabled } from "@/lib/social/publication-provider";
+
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "crypto";
 import { appUrl } from "@/app/api/meta/helpers";
 import { POST_PLATFORMS, type Platform } from "@/lib/posts/types";
@@ -31,7 +33,7 @@ export function providerConfig(platform: Platform): ProviderConfig | null {
         tokenUrl: "https://graph.facebook.com/v21.0/oauth/access_token",
         scope:
           platform === "instagram"
-            ? "instagram_basic,instagram_content_publish,pages_show_list"
+            ? "instagram_basic,instagram_content_publish,pages_show_list,pages_read_engagement"
             : "pages_manage_posts,pages_show_list,pages_read_engagement",
         clientId: process.env.META_APP_ID?.trim(),
         clientSecret: process.env.META_APP_SECRET?.trim(),
@@ -50,7 +52,7 @@ export function providerConfig(platform: Platform): ProviderConfig | null {
       return {
         authorizeUrl: "https://www.linkedin.com/oauth/v2/authorization",
         tokenUrl: "https://www.linkedin.com/oauth/v2/accessToken",
-        scope: "w_member_social r_liteprofile",
+        scope: publicationProviderEnabled("linkedin") ? "openid profile w_member_social" : "w_member_social r_liteprofile",
         clientId: process.env.LINKEDIN_CLIENT_ID?.trim(),
         clientSecret: process.env.LINKEDIN_CLIENT_SECRET?.trim(),
         usesPkce: false,
