@@ -19,11 +19,13 @@ export type OutboundJobStatus =
   | "sending"
   | "sent"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "needs_review";
 
 export interface OutboundJobRow {
   id: string;
   draft_id: string | null;
+  approved_revision?: string | null;
   team_id: string;
   workspace_id: string | null;
   conversation_id: string | null;
@@ -38,6 +40,10 @@ export interface OutboundJobRow {
   updated_at: string;
 }
 
+export function nativeOutboundQueueEnabled(): boolean {
+  return process.env.NATIVE_OUTBOUND_QUEUE === "true";
+}
+
 export interface QueueOutboundJobInput {
   draftId: string;
   teamId: string;
@@ -46,12 +52,7 @@ export interface QueueOutboundJobInput {
   channel: string | null;
 }
 
-/**
- * Upsert a `queued` job keyed by `draft_id` (unique index `outbound_jobs_draft_id_uidx`). Safe to
- * call more than once for the same draft — approving a draft and then having the autopilot/
- * send-reply path run again just refreshes the same row. Returns the row on success, null on any
- * failure (never throws).
- */
+/** Insert legacy work once per draft. Repeated requests return the existing job and its owner. */
 export async function queueOutboundJob(
   supabase: SupabaseClient,
   input: QueueOutboundJobInput,
@@ -68,7 +69,7 @@ export async function queueOutboundJob(
           channel: input.channel,
           status: "queued" satisfies OutboundJobStatus,
         },
-        { onConflict: "draft_id" },
+        { onConflict: "draft_id", ignoreDuplicates: true },
       )
       .select("*")
       .maybeSingle();
@@ -77,7 +78,10 @@ export async function queueOutboundJob(
       console.error("[outbound-jobs] queue error:", error.message);
       return null;
     }
-    return (data as OutboundJobRow | null) ?? null;
+    if (data) return data as OutboundJobRow;
+    const existing = await supabase.from("outbound_jobs").select("*")
+      .eq("draft_id", input.draftId).eq("team_id", input.teamId).maybeSingle();
+    return existing.error ? null : existing.data as OutboundJobRow | null;
   } catch (e) {
     console.error("[outbound-jobs] queue threw:", e instanceof Error ? e.message : e);
     return null;
@@ -112,9 +116,10 @@ export async function markOutboundJobResult(
   try {
     const { data: current } = await supabase
       .from("outbound_jobs")
-      .select("attempts")
+      .select("attempts, approved_revision")
       .eq("draft_id", draftId)
       .maybeSingle();
+    if (current?.approved_revision) return;
     const currentAttempts = (current as { attempts?: unknown } | null)?.attempts;
     const attempts = typeof currentAttempts === "number" ? currentAttempts : 0;
     if (outcome.status !== "cancelled") patch.attempts = attempts + 1;

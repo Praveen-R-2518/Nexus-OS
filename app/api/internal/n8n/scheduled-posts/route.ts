@@ -1,3 +1,4 @@
+import { nativeSocialQueueEnabled } from "@/lib/posts/publication-jobs";
 import { NextResponse } from "next/server";
 import { rateLimitDurable, requireN8nBootstrapToken } from "@/lib/api-security";
 import { signPostMediaUrl } from "@/lib/posts/publish-media";
@@ -28,6 +29,7 @@ export async function GET(request: Request) {
 
   const unauthorized = requireN8nBootstrapToken(request);
   if (unauthorized) return unauthorized;
+  if (nativeSocialQueueEnabled()) return NextResponse.json({ success: true, data: [] });
 
   let supabase;
   try {
@@ -44,6 +46,7 @@ export async function GET(request: Request) {
     .from("social_posts")
     .update({ status: "publishing", updated_at: nowIso })
     .eq("status", "scheduled")
+    .eq("native_publication_owner", false)
     .lte("scheduled_at", nowIso)
     .or("approval_status.eq.approved,approved_at.not.is.null")
     .select("id, organization_id, platforms, captions, media_url, user_description");

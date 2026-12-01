@@ -56,19 +56,22 @@ export async function getWorkspaceMetaCredential(
   supabase: SupabaseClient,
   workspaceId: string,
   platform: MetaPlatform,
+  credentialId?: string,
 ): Promise<MetaCredentialResult> {
   if (!isEncryptionConfigured()) {
     return { ok: false, error: "encryption_not_configured" };
   }
 
-  const { data: row, error } = await supabase
+  let query = supabase
     .from("meta_credentials")
     .select(
       "id, workspace_id, team_id, platform, page_id, wa_phone_number_id, access_token_encrypted, token_expiry",
     )
     .eq("workspace_id", workspaceId)
     .eq("platform", platform)
-    .eq("status", "connected")
+    .eq("status", "connected");
+  if (credentialId) query = query.eq("id", credentialId);
+  const { data: row, error } = await query
     .order("updated_at", { ascending: false })
     .limit(1)
     .maybeSingle();

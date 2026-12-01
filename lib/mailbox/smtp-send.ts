@@ -22,6 +22,9 @@ export interface SmtpSendParams {
   subject: string;
   /** Plain-text body. */
   body: string;
+  signal?: AbortSignal;
+  quiet?: boolean;
+  destination?: { address: string; hostname: string };
 }
 
 export interface SmtpSendResult {
@@ -30,7 +33,7 @@ export interface SmtpSendResult {
 
 export class SmtpSendError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, readonly confirmedRejection = false) {
     super(message);
     this.name = "SmtpSendError";
     this.status = status;
@@ -58,14 +61,17 @@ export async function sendSmtpMessage(params: SmtpSendParams): Promise<SmtpSendR
     if (!to || !params.smtp.host) {
       throw new SmtpSendError("Sandbox transport: missing recipient/host", 400);
     }
-    console.log(
+    if (!params.quiet) console.log(
       `[smtp:sandbox] pretend-sent to=${to} via ${params.smtp.host} (SMTP NOT called)`,
     );
     return { messageId: `sandbox-${Date.now()}` };
   }
 
+  const { destination } = params;
+  params.signal?.throwIfAborted();
   const transport = nodemailer.createTransport({
-    host: params.smtp.host,
+    host: destination?.address ?? params.smtp.host,
+    ...(destination ? { requireTLS: !params.smtp.tls, tls: { servername: destination.hostname, rejectUnauthorized: true } } : {}),
     port: params.smtp.port,
     secure: params.smtp.tls,
     auth: { user: params.smtp.user, pass: params.smtp.pass },
@@ -74,6 +80,8 @@ export async function sendSmtpMessage(params: SmtpSendParams): Promise<SmtpSendR
     socketTimeout: 20_000,
   });
 
+  const abort = () => transport.close();
+  params.signal?.addEventListener("abort", abort, { once: true });
   try {
     const info = await transport.sendMail({
       from,
@@ -83,11 +91,14 @@ export async function sendSmtpMessage(params: SmtpSendParams): Promise<SmtpSendR
     });
     return { messageId: info.messageId ?? "" };
   } catch (e) {
+    const code = Number((e as { responseCode?: unknown } | null)?.responseCode ?? 0);
     throw new SmtpSendError(
       `SMTP send failed: ${e instanceof Error ? e.message : String(e)}`,
       502,
+      code >= 400 && code <= 599,
     );
   } finally {
+    params.signal?.removeEventListener("abort", abort);
     transport.close();
   }
 }

@@ -356,6 +356,10 @@ const schedulerTokens = {
   dailyReports: "DAILY_REPORT_SCHEDULER_TOKEN",
   nativeInbound: "NATIVE_INBOUND_SCHEDULER_TOKEN",
   nativeGmail: "NATIVE_GMAIL_SCHEDULER_TOKEN",
+  gmailImport: "GMAIL_IMPORT_SCHEDULER_TOKEN",
+  nativeMailbox: "NATIVE_MAILBOX_SCHEDULER_TOKEN",
+  nativeOutbound: "NATIVE_OUTBOUND_SCHEDULER_TOKEN",
+  socialPublication: "SOCIAL_PUBLICATION_SCHEDULER_TOKEN",
 } as const;
 
 export function requireSchedulerToken(

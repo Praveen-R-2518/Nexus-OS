@@ -67,7 +67,7 @@ export async function POST(request: Request) {
   };
   if (statusRaw === "published") patch.published_at = new Date().toISOString();
 
-  const { error } = await supabase.from("social_posts").update(patch).eq("id", postId);
+  const { error } = await supabase.from("social_posts").update(patch).eq("id", postId).eq("native_publication_owner", false);
   if (error) {
     console.error("[internal n8n post-result] Supabase error:", error);
     return NextResponse.json(

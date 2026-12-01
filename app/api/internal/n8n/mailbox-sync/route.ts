@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { rateLimit, requireN8nBootstrapToken } from "@/lib/api-security";
+import { nativeInboundChannels } from "@/lib/native-inbound/routing";
 import { runMailboxSync } from "@/lib/mailbox/sync";
 
 export const runtime = "nodejs";
@@ -16,6 +17,10 @@ export async function POST(request: Request) {
 
   const unauthorized = requireN8nBootstrapToken(request);
   if (unauthorized) return unauthorized;
+
+  if (nativeInboundChannels().includes("email")) {
+    return NextResponse.json({ status: "native_mailbox_owner" });
+  }
 
   const result = await runMailboxSync();
   return NextResponse.json(result.body, { status: result.status });

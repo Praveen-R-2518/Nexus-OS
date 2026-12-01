@@ -59,9 +59,17 @@ const STATUS_LABELS: Record<ReplyDraft["approval_status"], string> = {
   rejected: "REJECTED",
 };
 
-// TODO(durable-outbound UI): surface `outbound_jobs.status` (queued/claiming/sending/sent/failed)
-// on approved drafts — requires joining outbound_jobs in GET /api/reply-drafts (or a dedicated
-// field on the PATCH /api/approval response persisted client-side). Types: lib/outbound-jobs.ts.
+function draftStatusLabel(draft: ReplyDraft): string {
+  switch (draft.delivery_status) {
+    case "queued": return "QUEUED FOR DELIVERY";
+    case "claiming":
+    case "sending": return "SENDING";
+    case "needs_review": return "DELIVERY NEEDS REVIEW";
+    case "failed": return "DELIVERY FAILED";
+    case "sent": return "SENT";
+    default: return STATUS_LABELS[draft.approval_status] ?? draft.approval_status.toUpperCase();
+  }
+}
 
 const SORT_WEIGHT: Record<ReplyDraft["approval_status"], number> = {
   pending: 0,
@@ -133,7 +141,7 @@ function mergeDraftsWithConversations(
 function sortDrafts(drafts: DraftItem[]): DraftItem[] {
   return [...drafts].sort((a, b) => {
     const statusDelta =
-      SORT_WEIGHT[a.approval_status] - SORT_WEIGHT[b.approval_status];
+      (SORT_WEIGHT[a.approval_status] ?? 3) - (SORT_WEIGHT[b.approval_status] ?? 3);
     if (statusDelta !== 0) return statusDelta;
     const riskDelta = b.conversation.risk_score - a.conversation.risk_score;
     if (riskDelta !== 0) return riskDelta;
@@ -334,7 +342,7 @@ export default function ApprovalPage() {
     await optimisticallyMoveDraft(
       draft,
       "approved",
-      () => approveReply(draft.id, draftText),
+      () => approveReply(draft.id, draftText, draft.updated_at),
       "Reply queued for sending",
     );
   }
@@ -352,7 +360,7 @@ export default function ApprovalPage() {
     await optimisticallyMoveDraft(
       draft,
       "rejected",
-      () => rejectReply(draft.id, reason),
+      () => rejectReply(draft.id, reason, draft.updated_at),
       "Draft rejected",
     );
   }
@@ -536,7 +544,7 @@ export default function ApprovalPage() {
                               <Badge
                                 variant="status"
                                 value={draft.approval_status}
-                                label={STATUS_LABELS[draft.approval_status]}
+                                label={draftStatusLabel(draft)}
                               />
                               <span className="ml-auto text-base font-bold tabular-nums text-status-positive">
                                 {formatCurrency(
@@ -600,7 +608,7 @@ export default function ApprovalPage() {
                     <Badge
                       variant="status"
                       value={selectedDraft.approval_status}
-                      label={STATUS_LABELS[selectedDraft.approval_status]}
+                      label={draftStatusLabel(selectedDraft)}
                     />
                     <span
                       className={cn(

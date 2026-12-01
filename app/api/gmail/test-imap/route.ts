@@ -1,5 +1,4 @@
 import { NextResponse } from "next/server";
-import Imap from "imap";
 import nodemailer from "nodemailer";
 import {
   JSON_LIMITS,
@@ -7,6 +6,8 @@ import {
   readJsonObjectWithLimit,
 } from "@/lib/api-security";
 import { encryptSecret, isEncryptionConfigured } from "@/lib/encryption/credential-secret";
+import { verifyMailboxImap } from "@/lib/mailbox/imap";
+import { resolveMailboxDestination } from "@/lib/mailbox/destination";
 import { createSupabaseRouteHandlerClient } from "@/lib/supabase/route-handler";
 
 export const runtime = "nodejs";
@@ -63,66 +64,19 @@ function readSmtpSettings(body: Body): MailboxSettings | null {
   return { host, port, tls };
 }
 
-function testImap(
-  user: string,
-  password: string,
-  settings: MailboxSettings,
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const imap = new Imap({
-      user,
-      password,
-      host: settings.host,
-      port: settings.port,
-      tls: settings.tls,
-      tlsOptions: { servername: settings.host },
-      connTimeout: 12_000,
-      authTimeout: 12_000,
-    });
-
-    const timer = setTimeout(() => {
-      try {
-        imap.end();
-      } catch {
-        // ignore
-      }
-      reject(new Error("IMAP connection timed out"));
-    }, 12_000);
-
-    imap.once("ready", () => {
-      clearTimeout(timer);
-      try {
-        imap.end();
-      } catch {
-        // ignore
-      }
-      resolve();
-    });
-
-    imap.once("error", (err: Error) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-
-    try {
-      imap.connect();
-    } catch (e) {
-      clearTimeout(timer);
-      reject(e instanceof Error ? e : new Error(String(e)));
-    }
-  });
-}
-
 /** Verify the mailbox can authenticate for SMTP send before we save it (nodemailer.verify). */
 async function testSmtp(
   user: string,
   password: string,
   settings: MailboxSettings,
 ): Promise<void> {
+  const { address, hostname } = await resolveMailboxDestination(settings.host, settings.port);
   const transport = nodemailer.createTransport({
-    host: settings.host,
+    host: address,
     port: settings.port,
     secure: settings.tls,
+    requireTLS: !settings.tls,
+    tls: { servername: hostname, rejectUnauthorized: true },
     auth: { user, pass: password },
     connectionTimeout: 12_000,
     greetingTimeout: 12_000,
@@ -249,7 +203,7 @@ export async function POST(request: Request) {
   const smtpSettings = readSmtpSettings(body);
 
   try {
-    await testImap(username, password, imapSettings);
+    await verifyMailboxImap({ ...imapSettings, user: username, pass: password });
   } catch {
     return NextResponse.json(
       {

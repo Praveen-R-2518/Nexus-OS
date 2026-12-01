@@ -358,6 +358,7 @@ export async function handleGmailOAuthCallback(
     const enqueue = await deps.enqueueBackfill(serviceSupabase, {
       workspaceId: workspace_id,
       teamId: team_id,
+      accountEmail: email,
     });
     if (enqueue.error) logStageError("enqueue_gmail_backfill", enqueue.error);
   } catch (e) {

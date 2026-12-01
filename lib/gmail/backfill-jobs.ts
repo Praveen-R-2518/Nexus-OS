@@ -28,7 +28,7 @@ export function backfillAfterDate(days: number = DEFAULT_BACKFILL_DAYS): string 
 /** Idempotent enqueue: skip if workspace already has pending/running job. */
 export async function enqueueGmailBackfillJob(
   supabase: SupabaseClient,
-  input: { workspaceId: string; teamId: string | null; afterDate?: string },
+  input: { workspaceId: string; teamId: string | null; accountEmail?: string; afterDate?: string },
 ): Promise<{ enqueued: boolean; jobId: string | null; error: string | null }> {
   const { data: existing, error: lookupErr } = await supabase
     .from(TABLE)
@@ -50,11 +50,17 @@ export async function enqueueGmailBackfillJob(
       workspace_id: input.workspaceId,
       team_id: input.teamId,
       status: "pending",
+      ...(input.accountEmail ? { account_email: input.accountEmail } : {}),
       after_date: input.afterDate ?? backfillAfterDate(),
     })
     .select("id")
     .maybeSingle();
 
+  if (error?.code === "23505") {
+    const current = await supabase.from(TABLE).select("id").eq("workspace_id", input.workspaceId)
+      .in("status", ["pending", "running"]).maybeSingle();
+    if (current.data?.id) return { enqueued: false, jobId: current.data.id as string, error: null };
+  }
   if (error || !data?.id) {
     return { enqueued: false, jobId: null, error: error?.message ?? "insert_failed" };
   }
@@ -71,6 +77,7 @@ export async function claimGmailBackfillJob(
       "id, workspace_id, team_id, status, after_date, page_token, messages_fetched, messages_forwarded, last_error",
     )
     .in("status", ["pending", "running"])
+    .eq("native_owner", false)
     .order("created_at", { ascending: true })
     .limit(1);
 
@@ -89,13 +96,16 @@ export async function claimGmailBackfillJob(
   };
   if (row.status === "pending") patch.started_at = new Date().toISOString();
 
-  const { error: patchErr } = await supabase
+  const { data: updated, error: patchErr } = await supabase
     .from(TABLE)
     .update(patch)
     .eq("id", id)
-    .in("status", ["pending", "running"]);
+    .eq("native_owner", false)
+    .in("status", ["pending", "running"])
+    .select("id")
+    .maybeSingle();
 
-  if (patchErr) return null;
+  if (patchErr || !updated) return null;
 
   return {
     id,
@@ -125,6 +135,7 @@ export async function updateGmailBackfillJobProgress(
     .from(TABLE)
     .select("messages_fetched, messages_forwarded")
     .eq("id", jobId)
+    .eq("native_owner", false)
     .maybeSingle();
 
   if (readErr || !current) return false;
@@ -148,6 +159,6 @@ export async function updateGmailBackfillJobProgress(
     if (patch.status === "completed") update.completed_at = new Date().toISOString();
   }
 
-  const { error } = await supabase.from(TABLE).update(update).eq("id", jobId);
+  const { error } = await supabase.from(TABLE).update(update).eq("id", jobId).eq("native_owner", false);
   return !error;
 }

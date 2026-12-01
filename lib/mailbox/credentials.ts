@@ -76,18 +76,21 @@ const MAILBOX_SELECT =
 export async function getWorkspaceMailboxCredential(
   supabase: SupabaseClient,
   workspaceId: string,
+  credentialId?: string,
 ): Promise<MailboxCredentialResult> {
   if (!isEncryptionConfigured()) {
     return { ok: false, error: "encryption_not_configured" };
   }
 
-  const { data: row, error } = await supabase
+  let query = supabase
     .from("gmail_credentials")
     .select(MAILBOX_SELECT)
     .eq("workspace_id", workspaceId)
     .eq("credential_type", "imap")
     .eq("status", "connected")
-    .not("imap_host", "is", null)
+    .not("imap_host", "is", null);
+  if (credentialId) query = query.eq("id", credentialId);
+  const { data: row, error } = await query
     .order("updated_at", { ascending: false })
     .limit(1)
     .maybeSingle();

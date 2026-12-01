@@ -142,6 +142,7 @@ export async function fetchDailyReport(): Promise<DailyReport | null> {
 export async function approveReply(
   draftId: string,
   draftText?: string,
+  draftVersion?: string,
 ): Promise<void> {
   await requestJson<{ success: boolean }>("/api/approval", {
     method: "PATCH",
@@ -149,6 +150,7 @@ export async function approveReply(
       draft_id: draftId,
       action: "approve",
       draft_text: draftText,
+      draft_version: draftVersion,
     }),
   });
 }
@@ -156,6 +158,7 @@ export async function approveReply(
 export async function rejectReply(
   draftId: string,
   reason: string,
+  draftVersion?: string,
 ): Promise<void> {
   await requestJson<{ success: boolean }>("/api/approval", {
     method: "PATCH",
@@ -163,6 +166,7 @@ export async function rejectReply(
       draft_id: draftId,
       action: "reject",
       rejection_reason: reason,
+      draft_version: draftVersion,
     }),
   });
 }

@@ -1,0 +1,75 @@
+-- Minimal platform prerequisites for the real worker migrations on disposable PostgreSQL.
+-- Hosted Supabase supplies these roles and tables through the earlier migrations.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role BYPASSRLS; END IF;
+END
+$$;
+create schema private;
+grant usage on schema private to service_role;
+create table public.organizations (id uuid primary key);
+create table public.teams (id uuid primary key, organization_id uuid references public.organizations, owner_id uuid);
+create table public.workspaces (id uuid primary key, team_id uuid references public.teams);
+create table public.profiles (id uuid primary key, team_id uuid references public.teams);
+create table public.user_profiles (id uuid primary key, organization_id uuid references public.organizations);
+create table public.workspace_members (user_id uuid, team_id uuid);
+create table public.gmail_credentials (
+  id uuid primary key, team_id uuid references public.teams, workspace_id uuid references public.workspaces,
+  credential_type text not null, status text not null, sync_enabled boolean not null default true,
+  email_address text not null, imap_host text, imap_port integer, imap_tls boolean, imap_username text,
+  smtp_host text, smtp_port integer, smtp_tls boolean, updated_at timestamptz default now()
+);
+create table public.inbound_events (
+  id uuid primary key default gen_random_uuid(), platform text, external_message_id text, status text,
+  team_id uuid, workspace_id uuid, attempts integer default 0, raw_payload jsonb, received_at timestamptz, processed_at timestamptz
+);
+create table public.business_profiles (
+  team_id uuid, workspace_id uuid, fb_page_id text, ig_account_id text, wa_phone_number_id text
+);
+create table public.meta_credentials (
+  id uuid primary key, team_id uuid, workspace_id uuid, status text, platform text, page_id text, ig_account_id text,
+  wa_phone_number_id text, updated_at timestamptz default now()
+);
+create table public.conversations (
+  id uuid primary key, team_id uuid, workspace_id uuid, customer_email text, customer_phone text,
+  source text, status text, updated_at timestamptz default now()
+);
+create table public.reply_drafts (
+  id uuid primary key, team_id uuid, workspace_id uuid, conversation_id uuid, draft_text text,
+  approval_status text default 'pending', approved_at timestamptz, rejected_at timestamptz, rejection_reason text,
+  sent_at timestamptz, updated_at timestamptz default now(), provider_message_id text
+);
+create table public.outbound_jobs (
+  id uuid primary key default gen_random_uuid(), team_id uuid, workspace_id uuid, draft_id uuid references public.reply_drafts,
+  conversation_id uuid, channel text, status text default 'queued'
+    check (status in ('queued','claiming','sending','sent','failed','cancelled')),
+  attempts integer not null default 0, claimed_at timestamptz, sent_at timestamptz, provider_message_id text,
+  last_error text, created_at timestamptz default now(), updated_at timestamptz default now()
+);
+create unique index outbound_jobs_draft_id_uidx on public.outbound_jobs (draft_id) where draft_id is not null;
+alter table public.outbound_jobs enable row level security;
+create policy outbound_jobs_team_select on public.outbound_jobs for select to authenticated
+  using (team_id::text = current_setting('test.team',true));
+grant select on public.outbound_jobs to authenticated;
+
+create table public.social_posts (
+  id uuid primary key, organization_id uuid references public.organizations, platforms text[], status text,
+  media_url text, captions jsonb, user_description text, approval_status text, scheduled_at timestamptz,
+  approved_at timestamptz, approved_by uuid, published_at timestamptz, publish_error text, updated_at timestamptz
+);
+create table public.social_credentials (
+  id uuid primary key, organization_id uuid references public.organizations, platform text, access_token text,
+  refresh_token text, access_token_encrypted text, refresh_token_encrypted text, unique(organization_id,platform)
+);
+grant select, insert, update, delete on all tables in schema public to service_role;
+grant select, update, delete on public.reply_drafts, public.social_posts to authenticated;
+
+create schema storage;
+grant usage on schema storage to service_role;
+create table storage.objects (
+  id uuid primary key, bucket_id text, name text, version text, updated_at timestamptz default now(), metadata jsonb,
+  unique (bucket_id,name)
+);
+grant select on storage.objects to service_role;

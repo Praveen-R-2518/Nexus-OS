@@ -1,3 +1,4 @@
+import { nativeOutboundQueueEnabled } from "@/lib/outbound-jobs";
 import { NextResponse } from "next/server";
 import type { PostgrestError } from "@supabase/supabase-js";
 import { requireApiTenantContext } from "@/lib/api-security";
@@ -123,7 +124,7 @@ export async function GET(request: Request) {
         },
       }));
 
-      return NextResponse.json({ data: dataOut, source: "live" });
+      return replyDraftResponse(dataOut);
     }
   }
 
@@ -134,5 +135,17 @@ export async function GET(request: Request) {
   const rows = (data ?? []) as ReplyDraftRow[];
   const dataOut = mapRowsToReplyDraftWithConversation(rows);
 
-  return NextResponse.json({ data: dataOut, source: "live" });
+  return replyDraftResponse(dataOut);
+
+  async function replyDraftResponse(drafts: ReplyDraftWithConversation[]) {
+    if (drafts.length && nativeOutboundQueueEnabled()) {
+      const jobs = await supabase.from("outbound_jobs").select("draft_id,status")
+        .eq("team_id", teamId).not("approved_revision", "is", null);
+      if (!jobs.error) {
+        const status = new Map((jobs.data ?? []).map((job) => [job.draft_id, job.status]));
+        for (const draft of drafts) draft.delivery_status = status.get(draft.id);
+      }
+    }
+    return NextResponse.json({ data: drafts, source: "live" });
+  }
 }

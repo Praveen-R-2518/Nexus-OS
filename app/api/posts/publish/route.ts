@@ -1,3 +1,4 @@
+import { isSocialPublishingEnabled } from "@/lib/feature-flags";
 import { NextResponse } from "next/server";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
@@ -8,6 +9,9 @@ import {
   readJsonObjectWithLimit,
   requireApiOrgContext,
 } from "@/lib/api-security";
+import { nativeSocialQueueEnabled } from "@/lib/posts/publication-jobs";
+import { createServerClient } from "@/lib/supabase";
+import { parseWorkspaceId } from "@/lib/workspace-id";
 import type { Platform } from "@/lib/posts/types";
 
 export const dynamic = "force-dynamic";
@@ -42,15 +46,40 @@ export async function POST(request: Request) {
   const postId = typeof parsed.body.postId === "string" ? parsed.body.postId.trim() : "";
   if (!postId) return jsonError("postId is required", 400);
 
+  if (nativeSocialQueueEnabled()) {
+    if (!isSocialPublishingEnabled()) return jsonError("Social publishing is disabled", 403);
+    if (!parseWorkspaceId(postId)) return jsonError("Invalid post ID", 400);
+    const { data, error } = await createServerClient().rpc("enqueue_social_publication", {
+      p_post: postId, p_org: org.organizationId, p_actor: org.user.id,
+    });
+    if (error || !data) return jsonError("Unable to queue this post", 502);
+    if (data.error) {
+      const messages: Record<string, string> = {
+        not_found: "Post not found",
+        invalid_platforms: "Select at least one supported platform.",
+        invalid_media: "Select media stored in this organization before publishing.",
+        platform_disconnected: "Connect each selected platform before publishing.",
+        delivery_requires_review: "Review the previous publication attempt before retrying.",
+        legacy_in_flight: "This post already has a publication in progress.",
+        rejected: "This post was rejected. Edit it before publishing.",
+        published: "This post has already been published.",
+      };
+      return jsonError(messages[data.error] ?? "This post is unavailable for publication", data.error === "not_found" ? 404 : 409);
+    }
+    return NextResponse.json({ ok: true, status: data.status });
+  }
+
   // Load the post (RLS scopes to the caller's org).
   const { data: post, error: postErr } = await org.supabase
     .from("social_posts")
-    .select("id, status, platforms, approval_status, approved_at")
+    .select("id, status, platforms, approval_status, approved_at, native_publication_owner")
     .eq("id", postId)
     .eq("organization_id", org.organizationId)
     .maybeSingle();
   if (postErr) return jsonError(postErr.message, 500);
   if (!post) return jsonError("Post not found", 404);
+
+  if (post.native_publication_owner) return jsonError("This post belongs to the publication queue", 409);
 
   const platforms = ((post as { platforms: Platform[] | null }).platforms ?? []) as Platform[];
   if (platforms.length === 0) {

@@ -57,7 +57,7 @@ export async function GET(request: Request) {
   const { data: row, error } = await supabase
     .from("social_posts")
     .select(
-      "id, organization_id, platforms, captions, media_url, user_description, status",
+      "id, organization_id, platforms, captions, media_url, user_description, status, native_publication_owner",
     )
     .eq("id", postId)
     .eq("organization_id", organizationId)
@@ -76,6 +76,8 @@ export async function GET(request: Request) {
       { status: 404 },
     );
   }
+
+  if (row.native_publication_owner) return NextResponse.json({ error: "Post is owned by the publication queue" }, { status: 409 });
 
   const captions = (row.captions ?? {}) as PostCaptions;
   const platforms = ((row.platforms ?? []) as Platform[]) ?? [];

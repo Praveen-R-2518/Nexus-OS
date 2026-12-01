@@ -2,7 +2,7 @@
 
 Use one linked task per Codex session, in Plan mode followed by Build. Start with 00 to establish the deployment base. WF4 already exists at commit `48b81d5` in a separate worktree. Task 01 integrates and verifies that work. The plan files are in the current working tree; include them when preparing your integration branch.
 
-Review the [workflow baseline](BASELINE.md) and [timer and inbound rollout instructions](TIMERS-AND-INBOUND-ROLLOUT.md) for tasks 00–04. See the [native intake runbook](NATIVE-INTAKE-ROLLOUT.md) for tasks 05–09.
+Review the [workflow baseline](BASELINE.md) and [timer and inbound rollout instructions](TIMERS-AND-INBOUND-ROLLOUT.md) for tasks 00–04. See the [native intake runbook](NATIVE-INTAKE-ROLLOUT.md) for tasks 05–09. The [mailbox and delivery runbook](NATIVE-DELIVERY-ROLLOUT.md) covers tasks 10–14 and their hosted handover checks.
 
 ## Copy into Codex
 

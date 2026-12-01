@@ -49,6 +49,8 @@ export interface ReplyDraft {
   approved_at?: string;
   rejected_at?: string;
   rejection_reason?: string;
+  updated_at?: string;
+  delivery_status?: string;
   created_at: string;
 }
 

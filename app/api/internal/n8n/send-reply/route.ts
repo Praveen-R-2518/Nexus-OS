@@ -1,3 +1,4 @@
+import { nativeOutboundQueueEnabled } from "@/lib/outbound-jobs";
 import { NextResponse } from "next/server";
 import {
   JSON_LIMITS,
@@ -51,6 +52,7 @@ export async function POST(request: Request) {
     "internal n8n send-reply",
   );
   if (unauthorized) return unauthorized;
+  if (nativeOutboundQueueEnabled()) return NextResponse.json({ status: "native_outbound_owner" }, { status: 409 });
 
   let supabase;
   try {

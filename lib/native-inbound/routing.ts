@@ -8,5 +8,6 @@ export function nativeInboundChannels(): ScopedInboundChannel[] {
     channels.push("facebook", "instagram", "whatsapp");
   }
   if (process.env.NATIVE_GMAIL_INTAKE === "true") channels.push("gmail");
+  if (process.env.NATIVE_IMAP_INTAKE === "true") channels.push("email");
   return channels;
 }

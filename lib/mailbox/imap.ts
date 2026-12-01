@@ -12,6 +12,8 @@ import "server-only";
  * testable; `fetchMailboxMessages` is the injectable network boundary the poller stubs in tests.
  */
 
+import { createHash } from "node:crypto";
+import { resolveMailboxDestination } from "./destination";
 import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
 import type { MailboxEndpoint } from "@/lib/mailbox/credentials";
@@ -106,24 +108,16 @@ export async function fetchMailboxMessages(
   endpoint: MailboxEndpoint,
   opts: { sinceIso: string; max: number },
 ): Promise<MailboxMessage[]> {
-  const client = new ImapFlow({
-    host: endpoint.host,
-    port: endpoint.port,
-    secure: endpoint.tls,
-    auth: { user: endpoint.user, pass: endpoint.pass },
-    logger: false,
-    // Fail fast: a slow mailbox must not eat the whole poller runtime budget.
-    connectionTimeout: 12_000,
-    greetingTimeout: 12_000,
-    socketTimeout: 30_000,
-  });
+  const { client } = await secureImapClient(endpoint);
+  client.on("error", () => client.close());
 
   const since = new Date(opts.sinceIso);
   const results: MailboxMessage[] = [];
 
-  await client.connect();
-  const lock = await client.getMailboxLock("INBOX");
+  let lock;
   try {
+    await client.connect();
+    lock = await client.getMailboxLock("INBOX", { readOnly: true });
     const found = await client.search({ since }, { uid: true });
     const uids = (Array.isArray(found) ? found : [])
       .slice(-Math.max(1, opts.max)); // newest `max` uids
@@ -136,41 +130,121 @@ export async function fetchMailboxMessages(
       )) {
         const source = msg.source;
         if (!source) continue;
-        const parsed = await simpleParser(source);
-
-        const dateIso =
-          (parsed.date instanceof Date && !Number.isNaN(parsed.date.getTime())
-            ? parsed.date
-            : msg.internalDate instanceof Date
-              ? msg.internalDate
-              : new Date()
-          ).toISOString();
-
-        const fromText =
-          parsed.from?.text ??
-          (msg.envelope?.from?.[0]
-            ? `${msg.envelope.from[0].name ?? ""} <${msg.envelope.from[0].address ?? ""}>`.trim()
-            : "");
-
-        results.push({
-          uid: typeof msg.uid === "number" ? msg.uid : 0,
-          messageId: parsed.messageId ?? msg.envelope?.messageId ?? null,
-          subject: parsed.subject ?? msg.envelope?.subject ?? "",
-          from: fromText,
-          textPlain: parsed.text ?? "",
-          references: asStringArray(parsed.references),
-          inReplyTo: parsed.inReplyTo ?? null,
-          date: dateIso,
-          host: endpoint.host,
-        });
+        results.push(await parseMailboxMessage(msg, source, endpoint.host));
       }
     }
   } finally {
-    lock.release();
-    await client.logout().catch(() => {
-      /* best-effort close */
-    });
+    lock?.release();
+    client.close();
   }
 
   return results;
+}
+
+type FetchedMail = {
+  uid: number;
+  envelope?: { from?: Array<{ name?: string; address?: string }>; messageId?: string; subject?: string };
+  internalDate?: string | Date;
+};
+
+async function parseMailboxMessage(msg: FetchedMail, source: Buffer, host: string): Promise<MailboxMessage> {
+  const parsed = await simpleParser(source);
+  const date = parsed.date instanceof Date && !Number.isNaN(parsed.date.getTime())
+    ? parsed.date : msg.internalDate instanceof Date ? msg.internalDate : new Date();
+  const sender = msg.envelope?.from?.[0];
+  return {
+    uid: msg.uid,
+    messageId: parsed.messageId ?? msg.envelope?.messageId ?? null,
+    subject: parsed.subject ?? msg.envelope?.subject ?? "",
+    from: parsed.from?.text ?? (sender ? `${sender.name ?? ""} <${sender.address ?? ""}>`.trim() : ""),
+    textPlain: parsed.text ?? "",
+    references: asStringArray(parsed.references),
+    inReplyTo: parsed.inReplyTo ?? null,
+    date: date.toISOString(),
+    host,
+  };
+}
+
+async function secureImapClient(endpoint: MailboxEndpoint) {
+  const { address, hostname } = await resolveMailboxDestination(endpoint.host, endpoint.port);
+  return { hostname, client: new ImapFlow({
+    host: address, servername: hostname, port: endpoint.port, secure: endpoint.tls,
+    doSTARTTLS: endpoint.tls ? undefined : true,
+    tls: { rejectUnauthorized: true },
+    auth: { user: endpoint.user, pass: endpoint.pass }, logger: false, disableAutoIdle: true,
+    connectionTimeout: 8_000, greetingTimeout: 8_000, socketTimeout: 12_000,
+    maxLineLength: 1024 * 1024, maxLiteralSize: 8 * 1024 * 1024,
+  }) };
+}
+
+export async function verifyMailboxImap(endpoint: MailboxEndpoint) {
+  const { client } = await secureImapClient(endpoint);
+  const onError = () => client.close();
+  client.on("error", onError);
+  const timeout = setTimeout(onError, 12_000);
+  try {
+    await client.connect();
+  } finally {
+    clearTimeout(timeout);
+    client.close();
+  }
+}
+
+export async function fetchNativeMailboxPage(
+  endpoint: MailboxEndpoint,
+  opts: { validity: string | null; lastUid: number; recoverySince: string | null; now: number; signal: AbortSignal },
+) {
+  const { hostname, client } = await secureImapClient(endpoint);
+  opts.signal.throwIfAborted();
+  const abort = () => client.close();
+  client.on("error", abort);
+  opts.signal.addEventListener("abort", abort, { once: true });
+  try {
+    await client.connect();
+    const lock = await client.getMailboxLock("INBOX", { readOnly: true });
+    try {
+      const mailbox = client.mailbox;
+      if (!mailbox || !mailbox.uidValidity || !Number.isSafeInteger(mailbox.uidNext) || mailbox.uidNext < 1) {
+        throw new Error("mailbox_checkpoint_unavailable");
+      }
+      const validity = String(mailbox.uidValidity);
+      const sameMailbox = validity === opts.validity;
+      const previousUid = sameMailbox ? opts.lastUid : 0;
+      const recoverySince = sameMailbox ? opts.recoverySince : new Date(opts.now - 86_400_000).toISOString();
+      const upper = mailbox.uidNext - 1;
+      if (upper < previousUid) throw new Error("mailbox_checkpoint_invalid");
+      const search = upper > previousUid ? await client.search({
+        uid: `${previousUid + 1}:${upper}`,
+        ...(recoverySince ? { since: new Date(recoverySince) } : {}),
+      }, { uid: true }) : [];
+      if (!Array.isArray(search)) throw new Error("mailbox_search_failed");
+
+      const found = search.filter((uid) => uid > previousUid && uid <= upper).sort((a, b) => a - b);
+      const ids = [...new Set(found)].slice(0, 10);
+      const messages: MailboxMessage[] = [];
+      if (ids.length) {
+        for await (const msg of client.fetch(ids, { source: true, envelope: true, internalDate: true }, { uid: true })) {
+          opts.signal.throwIfAborted();
+          if (!msg.source || !ids.includes(msg.uid)) throw new Error("mailbox_message_unavailable");
+          const message = await parseMailboxMessage(msg, msg.source, hostname);
+          message.messageId ||= `<mime-${createHash("sha256").update(msg.source).digest("hex")}@nexus.local>`;
+          messages.push(message);
+        }
+        // A UID may have been expunged between SEARCH and FETCH. Confirm before advancing.
+        if (messages.length !== ids.length) {
+          const refound = await client.search({ uid: ids.join(",") }, { uid: true });
+          if (!Array.isArray(refound) || refound.some((uid) => !messages.some((msg) => msg.uid === uid))) {
+            throw new Error("mailbox_message_unavailable");
+          }
+        }
+      }
+      const hasMore = found.length > ids.length;
+      return { validity, messages, lastUid: hasMore ? ids[ids.length - 1] : upper, recoverySince: hasMore ? recoverySince : null };
+    } finally {
+      lock.release();
+    }
+  } finally {
+    opts.signal.removeEventListener("abort", abort);
+    client.close();
+  }
 }

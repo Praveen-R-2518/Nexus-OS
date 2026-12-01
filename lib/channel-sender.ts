@@ -14,12 +14,13 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { getWorkspaceGmailCredential } from "@/lib/gmail/credentials";
 import { GmailSendError, sendGmailMessage } from "@/lib/gmail/send";
 import { getWorkspaceMailboxCredential } from "@/lib/mailbox/credentials";
+import { resolveMailboxDestination } from "@/lib/mailbox/destination";
 import { SmtpSendError, sendSmtpMessage } from "@/lib/mailbox/smtp-send";
 import { getWorkspaceMetaCredential } from "@/lib/meta/credentials";
 import { MetaSendError, sendMetaMessage } from "@/lib/meta/send";
 import { chooseSendStrategy, type MetaPlatform } from "@/lib/meta/window";
 import { decideAutoSend } from "@/lib/approval-policy";
-import { markOutboundJobResult, queueOutboundJob } from "@/lib/outbound-jobs";
+import { markOutboundJobResult, nativeOutboundQueueEnabled, queueOutboundJob } from "@/lib/outbound-jobs";
 
 export interface SenderResult {
   status: number;
@@ -36,6 +37,7 @@ type DraftRow = {
   approval_status: string | null;
   confidence: number | null;
   sent_at: string | null;
+  updated_at: string;
 };
 
 type ConversationRow = {
@@ -118,13 +120,36 @@ function deriveSubject(rawPayload: unknown): string {
 }
 
 const DRAFT_SELECT =
-  "id, team_id, workspace_id, conversation_id, lead_id, draft_text, approval_status, confidence, sent_at";
+  "id, team_id, workspace_id, conversation_id, lead_id, draft_text, approval_status, confidence, sent_at, updated_at";
 
 export interface SendReplyInput {
   draftId: string;
   teamId: string;
   conversationId?: string | null;
   workspaceId?: string | null;
+}
+
+export type OutboundSender = {
+  id: string;
+  kind: string;
+  identity: string;
+  endpoint?: { host: string; port: number; tls: boolean; user: string };
+};
+
+export interface NativeDispatch {
+  account: OutboundSender;
+  autopilot: boolean;
+  beforeDispatch(sender: OutboundSender, recipient: string): Promise<boolean>;
+  messageId: string;
+  signal: AbortSignal;
+}
+
+function transportFailure(error: unknown, result: SenderResult, native?: NativeDispatch) {
+  if (!native) return result;
+  const rejected = error instanceof SmtpSendError ? error.confirmedRejection
+    : (error instanceof GmailSendError || error instanceof MetaSendError)
+      && error.status >= 400 && error.status < 500 && error.status !== 408;
+  return { ...result, body: { ...result.body, delivery: rejected ? "provider_rejected" : "delivery_unknown" } };
 }
 
 /**
@@ -137,6 +162,7 @@ export async function executeSendReply(
   supabase: SupabaseClient,
   input: SendReplyInput,
   preloadedDraft?: DraftRow,
+  native?: NativeDispatch,
 ): Promise<SenderResult> {
   const { draftId, teamId } = input;
 
@@ -167,6 +193,11 @@ export async function executeSendReply(
       `Draft is not approved (approval_status=${draft.approval_status ?? "null"})`,
       409,
     );
+  }
+
+  if (native?.autopilot) {
+    const decision = await resolveAutoSendDecision(supabase, draft, teamId, draft.lead_id, true);
+    if (!decision.autoSend) return { status: 409, body: { success: false, delivery: "approval_changed" } };
   }
 
   // Resolve the conversation + recipient.
@@ -200,14 +231,20 @@ export async function executeSendReply(
   // does not, so this upsert is what creates it for that path. From here on every return finalizes
   // the job to 'sent' or 'failed' via `finalize` so the row never stays stuck at 'queued' once a
   // send attempt has actually started.
-  await queueOutboundJob(supabase, {
+  const legacyJob = !native && await queueOutboundJob(supabase, {
     draftId,
     teamId,
     workspaceId,
     conversationId,
     channel: conversation.source ?? null,
   });
-  const finalize = (result: SenderResult) => finalizeOutboundJob(supabase, draftId, result);
+  if (legacyJob && legacyJob.approved_revision) return err("Reply is owned by the native outbound worker", 409);
+  const finalize = (result: SenderResult) => native ? Promise.resolve(result) : finalizeOutboundJob(supabase, draftId, result);
+  const start = async (id: string, kind: string, identity: string, recipient: string, endpoint?: OutboundSender["endpoint"]) =>
+    !native || native.beforeDispatch({ id, kind, identity, ...(endpoint ? { endpoint } : {}) }, recipient);
+  const changed = () => ({ status: 409, body: { success: false, delivery: "approval_changed" } });
+  const noSend = () => process.env.CHANNEL_SENDER_TRANSPORT === "sandbox" && native;
+
 
   // Channel dispatch (docs/meta_outbound.md §2): Meta sources go to the Graph
   // sender (kill-switch gated), everything else keeps the live Gmail path.
@@ -225,7 +262,7 @@ export async function executeSendReply(
         : (conversation.customer_email ?? "").trim());
     if (!recipient) return finalize(err("Conversation has no Meta recipient id to send to", 409));
 
-    const credResult = await getWorkspaceMetaCredential(supabase, workspaceId, metaPlatform);
+    const credResult = await getWorkspaceMetaCredential(supabase, workspaceId, metaPlatform, native?.account.id);
     if (!credResult.ok || !credResult.credential) {
       if (credResult.error === "encryption_not_configured") {
         return finalize(err("Server configuration error", 503));
@@ -261,8 +298,14 @@ export async function executeSendReply(
       );
     }
 
+    const { credential } = credResult;
+    if (native && process.env.META_SEND_ENABLED !== "true" && !noSend()) {
+      return finalize(err("Meta outbound sending is not enabled yet", 501));
+    }
+    if (native && (credential.teamId !== teamId || credential.workspaceId !== workspaceId)) return changed();
+    if (!await start(credential.id, metaPlatform, credential.senderId, recipient)) return changed();
     try {
-      const result = await sendMetaMessage(
+      const result = noSend() ? { messageId: native!.messageId } : await sendMetaMessage(
         {
           platform: metaPlatform,
           senderId: credResult.credential.senderId,
@@ -273,12 +316,12 @@ export async function executeSendReply(
             ? { template: { name: templateName, languageCode: templateLang } }
             : {}),
         },
-        { accessToken: credResult.credential.accessToken },
+        { accessToken: credential.accessToken, signal: native?.signal },
       );
       messageId = result.messageId;
     } catch (e) {
       const status = e instanceof MetaSendError ? e.status : 502;
-      console.error(
+      if (!native) console.error(
         `[channel-sender] meta transport error (upstream=${status}):`,
         e instanceof Error ? e.message : e,
       );
@@ -286,7 +329,7 @@ export async function executeSendReply(
       if (status === 501) {
         return finalize(err("Meta outbound sending is not enabled yet", 501));
       }
-      return finalize(err("Failed to send reply", 502));
+      return finalize(transportFailure(e, err("Failed to send reply", 502), native));
     }
   } else {
     const recipient = (conversation.customer_email ?? "").trim();
@@ -295,10 +338,13 @@ export async function executeSendReply(
     // Resolve the workspace's Gmail OAuth credential FIRST (decrypt + refresh server-side). This keeps
     // the Gmail path — and every existing test — byte-for-byte unchanged: a workspace with a connected
     // Gmail account never reaches the SMTP fallback below.
-    const credResult = await getWorkspaceGmailCredential(supabase, workspaceId);
-    if (credResult.ok && credResult.credential) {
+    const credResult = native?.account.kind === "smtp" ? { ok: false, error: "no_connected_credential" } as const
+      : await getWorkspaceGmailCredential(supabase, workspaceId,
+        native ? { id: native.account.id, signal: native.signal } : undefined);
+    if (credResult.ok && "credential" in credResult && credResult.credential) {
       const credential = credResult.credential;
-      // Send via the injectable transport (no state change on failure).
+      if (native && (credential.teamId !== teamId || credential.workspaceId !== workspaceId)) return changed();
+      if (!await start(credential.id, "gmail", credential.emailAddress, recipient)) return changed();
       try {
         const result = await sendGmailMessage({
           accessToken: credential.accessToken,
@@ -306,15 +352,16 @@ export async function executeSendReply(
           to: recipient,
           subject: deriveSubject(conversation.raw_payload),
           body: draft.draft_text,
+          ...(native ? { rfcMessageId: native.messageId, signal: native.signal, quiet: true } : {}),
         });
         messageId = result.messageId;
       } catch (e) {
         const upstream = e instanceof GmailSendError ? e.status : "n/a";
-        console.error(
+        if (!native) console.error(
           `[channel-sender] transport error (upstream=${upstream}):`,
           e instanceof Error ? e.message : e,
         );
-        return finalize(err("Failed to send reply", 502));
+        return finalize(transportFailure(e, err("Failed to send reply", 502), native));
       }
     } else if (credResult.error === "no_connected_credential") {
       // No Gmail OAuth mailbox for this workspace — fall through to a generic SMTP mailbox
@@ -322,8 +369,14 @@ export async function executeSendReply(
       // durable outbound bookkeeping; only the transport differs. Encryption is already gated above
       // (the Gmail resolver returns encryption_not_configured first), so at runtime the only mailbox
       // failure that isn't "no usable mailbox" is a decrypt error.
-      const mailbox = await getWorkspaceMailboxCredential(supabase, workspaceId);
+      const mailbox = await getWorkspaceMailboxCredential(supabase, workspaceId, native?.account.id);
       if (mailbox.ok && mailbox.credential?.smtp) {
+        const credential = mailbox.credential;
+        const { host, port, tls, user } = credential.smtp!;
+        if (native && (credential.teamId !== teamId || credential.workspaceId !== workspaceId)) return changed();
+        const destination = native && !noSend() ? await resolveMailboxDestination(host, port) : undefined;
+        native?.signal.throwIfAborted();
+        if (!await start(credential.id, "smtp", credential.emailAddress, recipient, { host, port, tls, user })) return changed();
         try {
           const result = await sendSmtpMessage({
             smtp: mailbox.credential.smtp,
@@ -331,15 +384,16 @@ export async function executeSendReply(
             to: recipient,
             subject: deriveSubject(conversation.raw_payload),
             body: draft.draft_text,
+            ...(native ? { signal: native.signal, quiet: true, destination } : {}),
           });
           messageId = result.messageId;
         } catch (e) {
           const upstream = e instanceof SmtpSendError ? e.status : "n/a";
-          console.error(
+          if (!native) console.error(
             `[channel-sender] smtp transport error (upstream=${upstream}):`,
             e instanceof Error ? e.message : e,
           );
-          return finalize(err("Failed to send reply", 502));
+          return finalize(transportFailure(e, err("Failed to send reply", 502), native));
         }
       } else if (mailbox.error === "decrypt_failed") {
         return finalize(err("Mailbox credential could not be used to send", 502));
@@ -353,6 +407,10 @@ export async function executeSendReply(
     } else {
       return finalize(err("No connected Gmail account for this workspace", 409));
     }
+  }
+
+  if (native) {
+    return { status: 200, body: { success: true, messageId } };
   }
 
   // Mark sent (draft) + replied (conversation). Tenant-scoped writes.
@@ -386,6 +444,47 @@ export async function executeSendReply(
   }
 
   return finalize({ status: 200, body: { success: true, alreadySent: false, messageId } });
+}
+
+async function resolveAutoSendDecision(
+  supabase: SupabaseClient, draft: DraftRow, teamId: string, leadId: string | null, strict: boolean,
+) {
+  if (strict && (!leadId || !draft.workspace_id)) return { autoSend: false, reason: "lead_unavailable" };
+  // Gather policy inputs (authoritative, server-side).
+  let lead: LeadRow = { estimated_value: null, risk_type: null, risk_score: null };
+  if (leadId) {
+    let leadQuery = supabase
+      .from("leads")
+      .select("estimated_value, risk_type, risk_score")
+      .eq("id", leadId)
+      .eq("team_id", teamId);
+    if (strict && draft.workspace_id) leadQuery = leadQuery.eq("workspace_id", draft.workspace_id);
+    const { data: leadData, error: leadError } = await leadQuery.maybeSingle();
+    if (strict && (leadError || !leadData)) return { autoSend: false, reason: "lead_unavailable" };
+    if (leadData) lead = leadData as LeadRow;
+  }
+
+  let profileQuery = supabase
+    .from("business_profiles")
+    .select("approval_mode, high_value_threshold, high_risk_score")
+    .eq("team_id", teamId);
+  if (strict && draft.workspace_id) profileQuery = profileQuery.eq("workspace_id", draft.workspace_id);
+  const { data: bpData, error: profileError } = await profileQuery
+    .limit(1)
+    .maybeSingle();
+  if (strict && (profileError || !bpData)) return { autoSend: false, reason: "profile_unavailable" };
+  const bp = bpData as BusinessProfileRow | null;
+  const approvalMode = bp?.approval_mode ?? null;
+
+  return decideAutoSend({
+    approvalMode,
+    estimatedValue: lead.estimated_value,
+    riskType: lead.risk_type,
+    riskScore: lead.risk_score,
+    confidence: draft.confidence,
+    highValueThreshold: bp?.high_value_threshold,
+    highRiskScore: bp?.high_risk_score,
+  });
 }
 
 export interface AutopilotInput {
@@ -425,37 +524,9 @@ export async function autopilotSend(
     return { status: 200, body: { success: true, alreadySent: true } };
   }
 
-  // Gather policy inputs (authoritative, server-side).
-  const leadId = input.leadId ?? draft.lead_id ?? null;
-  let lead: LeadRow = { estimated_value: null, risk_type: null, risk_score: null };
-  if (leadId) {
-    const { data: leadData } = await supabase
-      .from("leads")
-      .select("estimated_value, risk_type, risk_score")
-      .eq("id", leadId)
-      .eq("team_id", teamId)
-      .maybeSingle();
-    if (leadData) lead = leadData as LeadRow;
-  }
-
-  const { data: bpData } = await supabase
-    .from("business_profiles")
-    .select("approval_mode, high_value_threshold, high_risk_score")
-    .eq("team_id", teamId)
-    .limit(1)
-    .maybeSingle();
-  const bp = bpData as BusinessProfileRow | null;
-  const approvalMode = bp?.approval_mode ?? null;
-
-  const decision = decideAutoSend({
-    approvalMode,
-    estimatedValue: lead.estimated_value,
-    riskType: lead.risk_type,
-    riskScore: lead.risk_score,
-    confidence: draft.confidence,
-    highValueThreshold: bp?.high_value_threshold,
-    highRiskScore: bp?.high_risk_score,
-  });
+  const useQueue = nativeOutboundQueueEnabled();
+  const leadId = useQueue ? draft.lead_id : input.leadId ?? draft.lead_id ?? null;
+  const decision = await resolveAutoSendDecision(supabase, draft, teamId, leadId, useQueue);
 
   if (!decision.autoSend) {
     // Leave the draft pending for the founder approval queue.
@@ -463,6 +534,16 @@ export async function autopilotSend(
       status: 200,
       body: { success: true, autoSend: false, gated: true, reason: decision.reason },
     };
+  }
+
+  if (nativeOutboundQueueEnabled()) {
+    const { data, error } = await supabase.rpc("save_native_reply_decision", {
+      p_draft: draftId, p_team: teamId, p_actor: null, p_version: draft.updated_at,
+      p_action: "auto", p_text: null, p_reason: null,
+    });
+    if (error) return err("Unable to queue reply", 502);
+    if (data?.error || !data?.job) return err("Draft requires manual review", 409);
+    return { status: 200, body: { success: true, autoSend: true, queued: true, jobId: data.job.id } };
   }
 
   // Auto-approve, then send through the shared core (reusing the loaded draft).

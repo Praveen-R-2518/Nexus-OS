@@ -7,7 +7,7 @@ import {
   requireApiTenantContext,
 } from "@/lib/api-security";
 import { createServerClient } from "@/lib/supabase";
-import { queueOutboundJob, type OutboundJobRow } from "@/lib/outbound-jobs";
+import { nativeOutboundQueueEnabled, queueOutboundJob, type OutboundJobRow } from "@/lib/outbound-jobs";
 import type { ReplyDraft } from "@/types";
 
 export const dynamic = "force-dynamic";
@@ -17,6 +17,7 @@ type ApprovalBody = {
   action?: "approve" | "reject";
   rejection_reason?: string;
   draft_text?: string;
+  draft_version?: string;
 };
 
 function approvalWebhookUrl(): string | null {
@@ -57,7 +58,7 @@ export async function PATCH(request: Request) {
 
   if (
     body.action === "reject" &&
-    (!body.rejection_reason || body.rejection_reason.trim() === "")
+    (typeof body.rejection_reason !== "string" || body.rejection_reason.trim() === "")
   ) {
     return NextResponse.json(
       { error: "rejection_reason is required when rejecting" },
@@ -90,6 +91,34 @@ export async function PATCH(request: Request) {
   }
   if (!existing) {
     return NextResponse.json({ error: "Draft not found" }, { status: 404 });
+  }
+
+  if (nativeOutboundQueueEnabled()) {
+    if (body.draft_version !== undefined &&
+      (typeof body.draft_version !== "string" || !Number.isFinite(Date.parse(body.draft_version)))) {
+      return NextResponse.json({ error: "Invalid draft version" }, { status: 400 });
+    }
+    const version = body.draft_version ?? (existing as ReplyDraft).updated_at;
+    const { data, error } = await createServerClient().rpc("save_native_reply_decision", {
+      p_draft: draftId, p_team: teamId, p_actor: tenant.user.id, p_version: version,
+      p_action: body.action, p_text: draftText ?? null, p_reason: body.rejection_reason?.trim() ?? null,
+    });
+    if (error || !data) return NextResponse.json({ error: "Unable to save the draft decision" }, { status: 502 });
+    if (data.error) {
+      const messages: Record<string, string> = {
+        stale_version: "This draft has changed. Refresh before approving or rejecting it.",
+        delivery_requires_review: "This draft already has a delivery attempt that requires review.",
+        sender_unavailable: "Reconnect the mailbox or channel account before approving.",
+        invalid_recipient: "The conversation has no valid recipient.",
+        workspace_required: "The conversation needs a workspace before approval.",
+        invalid_draft: "The reply must contain between 1 and 50,000 characters.",
+      };
+      return NextResponse.json({ error: messages[data.error] ?? "Draft not available" },
+        { status: data.error === "not_found" ? 404 : data.error === "forbidden" ? 403 : 409 });
+    }
+    return NextResponse.json({
+      success: true, draft: data.draft, status: data.job?.status, outbound_job: data.job ?? null,
+    });
   }
 
   const conversationId = String(

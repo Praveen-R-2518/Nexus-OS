@@ -24,6 +24,9 @@ export interface SendEmailParams {
   subject: string;
   /** Plain-text body. */
   body: string;
+  rfcMessageId?: string;
+  signal?: AbortSignal;
+  quiet?: boolean;
 }
 
 export interface SendEmailResult {
@@ -50,6 +53,7 @@ export function buildRawMessage(params: Omit<SendEmailParams, "accessToken">): s
     `From: ${headerSafe(params.from)}`,
     `To: ${headerSafe(params.to)}`,
     `Subject: ${headerSafe(params.subject)}`,
+    ...(params.rfcMessageId ? [`Message-ID: <${headerSafe(params.rfcMessageId)}>`] : []),
     "MIME-Version: 1.0",
     'Content-Type: text/plain; charset="UTF-8"',
     "Content-Transfer-Encoding: 7bit",
@@ -75,7 +79,7 @@ export async function sendGmailMessage(
     if (!params.accessToken || !params.to) {
       throw new GmailSendError("Sandbox transport: missing accessToken/recipient", 400);
     }
-    console.log(
+    if (!params.quiet) console.log(
       `[gmail:sandbox] pretend-sent to=${params.to} bytes=${raw.length} (Gmail NOT called)`,
     );
     return { messageId: `sandbox-${Date.now()}` };
@@ -90,6 +94,7 @@ export async function sendGmailMessage(
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ raw }),
+      signal: params.signal,
     });
   } catch (e) {
     throw new GmailSendError(
@@ -115,4 +120,15 @@ export async function sendGmailMessage(
   }
 
   return { messageId };
+}
+
+/** A positive match is delivery evidence. An absent or unqueryable match never authorizes a resend. */
+export async function findGmailSentMessage(accessToken: string, messageId: string, signal: AbortSignal) {
+  const params = new URLSearchParams({ q: `in:sent rfc822msgid:${messageId}`, maxResults: "2" });
+  const response = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${params}`, {
+    headers: { Authorization: `Bearer ${accessToken}` }, signal,
+  });
+  if (!response.ok) return null;
+  const body = await response.json() as { messages?: Array<{ id?: string }> };
+  return body.messages?.length === 1 && typeof body.messages[0].id === "string" ? body.messages[0].id : null;
 }

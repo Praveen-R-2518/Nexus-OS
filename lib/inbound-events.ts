@@ -176,8 +176,12 @@ export async function fetchStuckInboundEvents(
   const nativeMeta = options.nativeChannels?.filter((channel) =>
     channel === "facebook" || channel === "instagram" || channel === "whatsapp") ?? [];
   if (nativeMeta.length) query = query.not("platform", "in", `(${nativeMeta.join(",")})`);
-  if (options.nativeChannels?.includes("gmail")) {
-    query = query.or("platform.neq.gmail,raw_payload->>__source.eq.email");
+  const nativeGmail = options.nativeChannels?.includes("gmail");
+  const nativeImap = options.nativeChannels?.includes("email");
+  if (nativeGmail && nativeImap) query = query.neq("platform", "gmail");
+  else if (nativeGmail) query = query.or("platform.neq.gmail,raw_payload->>__source.eq.email");
+  else if (nativeImap) {
+    query = query.or("platform.neq.gmail,raw_payload->>__source.is.null,raw_payload->>__source.neq.email");
   }
   const { data, error } = await query.order("received_at", { ascending: true }).limit(options.limit);
 

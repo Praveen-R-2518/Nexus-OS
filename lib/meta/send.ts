@@ -135,6 +135,7 @@ type GraphSendResponse = {
 /** Access token param for the send call. Never log or persist the token. */
 export interface MetaSendAuth {
   accessToken: string;
+  signal?: AbortSignal;
 }
 
 /**
@@ -167,6 +168,7 @@ export async function sendMetaMessage(
         "Content-Type": "application/json",
       },
       body: JSON.stringify(request.body),
+      signal: auth.signal,
     });
     raw = await res.text();
   } catch (e) {

@@ -1,3 +1,4 @@
+import { nativeOutboundQueueEnabled } from "@/lib/outbound-jobs";
 import { NextResponse } from "next/server";
 import { rateLimit, requireN8nBootstrapToken } from "@/lib/api-security";
 import { createServerClient } from "@/lib/supabase";
@@ -33,6 +34,7 @@ export async function POST(request: Request) {
 
   const unauthorized = requireN8nBootstrapToken(request);
   if (unauthorized) return unauthorized;
+  if (nativeOutboundQueueEnabled()) return NextResponse.json({ status: "native_outbound_owner" }, { status: 409 });
 
   let supabase;
   try {
