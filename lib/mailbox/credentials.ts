@@ -28,6 +28,7 @@ export interface ResolvedMailboxCredential {
   workspaceId: string;
   teamId: string | null;
   emailAddress: string;
+  connectedAt?: string | null;
   /** Present only when imap_host is configured. */
   imap: MailboxEndpoint | null;
   /** Present only when smtp_host is configured. */
@@ -51,6 +52,8 @@ type MailboxRow = {
   workspace_id: string;
   team_id: string | null;
   email_address: string;
+  last_verified_at: string | null;
+  created_at: string | null;
   imap_username: string | null;
   imap_password_encrypted: string | null;
   smtp_password_encrypted: string | null;
@@ -63,7 +66,7 @@ type MailboxRow = {
 };
 
 const MAILBOX_SELECT =
-  "id, workspace_id, team_id, email_address, imap_username, imap_password_encrypted, smtp_password_encrypted, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls";
+  "id, workspace_id, team_id, email_address, last_verified_at, created_at, imap_username, imap_password_encrypted, smtp_password_encrypted, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls";
 
 /**
  * Resolve the connected generic mailbox for a workspace. Returns decrypted IMAP/SMTP endpoints, or a
@@ -143,6 +146,7 @@ export async function getWorkspaceMailboxCredential(
       workspaceId: cred.workspace_id,
       teamId: cred.team_id,
       emailAddress: cred.email_address,
+      connectedAt: cred.last_verified_at ?? cred.created_at,
       imap,
       smtp,
     },

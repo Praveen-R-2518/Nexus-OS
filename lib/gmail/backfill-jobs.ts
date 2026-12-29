@@ -10,6 +10,8 @@ export interface GmailBackfillJob {
   teamId: string | null;
   status: GmailBackfillJobStatus;
   afterDate: string;
+  createdAt: string;
+  credentialId: string | null;
   pageToken: string | null;
   messagesFetched: number;
   messagesForwarded: number;
@@ -74,7 +76,7 @@ export async function claimGmailBackfillJob(
   let query = supabase
     .from(TABLE)
     .select(
-      "id, workspace_id, team_id, status, after_date, page_token, messages_fetched, messages_forwarded, last_error",
+      "id, workspace_id, team_id, status, after_date, created_at, credential_id, page_token, messages_fetched, messages_forwarded, last_error",
     )
     .in("status", ["pending", "running"])
     .eq("native_owner", false)
@@ -113,6 +115,8 @@ export async function claimGmailBackfillJob(
     teamId: (row.team_id as string | null) ?? null,
     status: "running",
     afterDate: row.after_date as string,
+    createdAt: row.created_at as string,
+    credentialId: (row.credential_id as string | null) ?? null,
     pageToken: (row.page_token as string | null) ?? null,
     messagesFetched: typeof row.messages_fetched === "number" ? row.messages_fetched : 0,
     messagesForwarded: typeof row.messages_forwarded === "number" ? row.messages_forwarded : 0,

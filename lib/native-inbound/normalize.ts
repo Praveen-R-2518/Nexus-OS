@@ -1,5 +1,5 @@
-import { parseGmail, parseEmail, parseFacebook, parseInstagram, parseWhatsapp } from "../../n8n_logic/multi_channel_normalizer";
-import { evaluateNoiseFilter } from "../../n8n_logic/noise_filter";
+import { parseGmail, parseEmail, parseFacebook, parseInstagram, parseWhatsapp } from "./multi_channel_normalizer";
+import { evaluateNoiseFilter } from "./noise_filter";
 import type { ScopedInboundChannel } from "@/lib/inbound-events";
 
 const parsers = {

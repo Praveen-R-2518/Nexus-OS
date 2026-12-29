@@ -1,3 +1,4 @@
+import { archiveHistoricalEmail, predatesConnection } from "@/lib/native-inbound/history";
 import { createServerClient } from "@/lib/supabase";
 import {
   DEFAULT_BATCH_SIZE,
@@ -103,7 +104,7 @@ export async function runGmailSync(
     };
     processed.push(outcome);
 
-    const credResult = await deps.resolveCredential(supabase, row.workspace_id);
+    const credResult = await deps.resolveCredential(supabase, row.workspace_id, { id: row.id });
     if (!credResult.ok || !credResult.credential) {
       outcome.error = credResult.error ?? "no_connected_credential";
       await supabase
@@ -137,6 +138,10 @@ export async function runGmailSync(
           credResult.credential.emailAddress,
         );
         if (!payload) continue;
+        if (predatesConnection(credResult.credential, message.internalDate ? payload.date : undefined)) {
+          await archiveHistoricalEmail(supabase, credResult.credential, messageId, payload);
+          continue;
+        }
 
         // Persist-before-forward (Task A.1): mirror the Meta webhook's durable ledger so a Gmail
         // message is never lost to a crashed/timed-out forward, and re-fetches of the same

@@ -18,8 +18,7 @@ import {
   listGmailMessageIds,
 } from "@/lib/gmail/backfill";
 import { getWorkspaceGmailCredential } from "@/lib/gmail/credentials";
-import { forwardInboundToN8n } from "@/lib/n8n-intake";
-import { markInboundEventsStatus, recordInboundEvent } from "@/lib/inbound-events";
+import { archiveHistoricalEmail, importCutoff } from "@/lib/native-inbound/history";
 
 import { nativeInboundChannels } from "@/lib/native-inbound/routing";
 
@@ -28,14 +27,7 @@ export const dynamic = "force-dynamic";
 
 const MAX_RUNTIME_MS = 55_000;
 
-/**
- * Gmail historical backfill worker (Task 3.4).
- *
- * Claims one pending/running gmail_backfill_jobs row, fetches up to one batch of inbox messages
- * via Gmail API, and forwards each through the same n8n intake path as live Gmail (WF0a ledger).
- * Bootstrap-token-guarded (this endpoint IS the claimer — no job token exists yet); intended for
- * n8n WF0e on a schedule.
- */
+/** Legacy timer only. Historical messages must never enter WF0a or its replay ledger. */
 export async function POST(request: Request) {
   const limited = rateLimit(request, "api:internal:n8n:gmail-backfill", 30, 60_000);
   if (limited) return limited;
@@ -73,7 +65,13 @@ export async function POST(request: Request) {
     return NextResponse.json({ success: true, claimed: false }, { status: 200 });
   }
 
-  const credResult = await getWorkspaceGmailCredential(supabase, job.workspaceId);
+  if (!job.credentialId) {
+    await updateGmailBackfillJobProgress(supabase, job.id, {
+      status: "failed", lastError: "legacy_cursor_requires_review",
+    });
+    return NextResponse.json({ success: false, error: "legacy_cursor_requires_review" }, { status: 409 });
+  }
+  const credResult = await getWorkspaceGmailCredential(supabase, job.workspaceId, { id: job.credentialId });
   if (!credResult.ok || !credResult.credential) {
     await updateGmailBackfillJobProgress(supabase, job.id, {
       status: "failed",
@@ -88,76 +86,37 @@ export async function POST(request: Request) {
   const started = Date.now();
   const pageToken = job.pageToken;
   let fetched = 0;
-  let forwarded = 0;
+  let archived = 0;
   let nextPageToken: string | null = null;
 
   try {
     const list = await listGmailMessageIds(credResult.credential.accessToken, {
       afterDate: job.afterDate,
+      beforeDate: importCutoff(credResult.credential, job.createdAt),
       pageToken,
       maxResults: DEFAULT_BATCH_SIZE,
     });
     nextPageToken = list.nextPageToken;
 
     for (const messageId of list.messageIds) {
-      if (Date.now() - started > MAX_RUNTIME_MS) break;
+      if (Date.now() - started > MAX_RUNTIME_MS) throw new Error("backfill_yield");
 
       fetched += 1;
-      const message = await fetchGmailMessage(credResult.credential.accessToken, messageId);
+      const message = await fetchGmailMessage(credResult.credential.accessToken, messageId, fetch, { strict: true });
       if (!message) continue;
 
       const payload = gmailMessageToIntakePayload(message, credResult.credential.emailAddress);
-      if (!payload) continue;
+      if (!payload || message.id !== messageId) throw new Error("invalid_backfill_message");
+      payload.textPlain = payload.textPlain.slice(0, 20_000);
+      if (Buffer.byteLength(JSON.stringify(payload)) > 256 * 1024) throw new Error("message_too_large");
 
-      // Persist-before-forward (Task A.1): same durable ledger the Meta webhook uses, so a
-      // backfill message is never lost to a crashed/timed-out forward, and re-running a job over
-      // an overlapping date range is a no-op instead of a duplicate forward.
-      const ledgerResult = await recordInboundEvent(supabase, {
-        platform: "gmail",
-        externalMessageId: payload.headers["message-id"],
-        rawPayload: payload,
-        workspaceId: credResult.credential.workspaceId,
-        teamId: credResult.credential.teamId,
-      });
-
-      if (ledgerResult.error) {
-        // Could not durably persist — skip forwarding so the message is never lost; the job
-        // keeps its page_token so a retry re-fetches this page and retries the ledger write.
-        continue;
-      }
-      if (ledgerResult.duplicate) {
-        // Already ingested by a previous backfill run over this workspace/date range.
-        continue;
-      }
-
-      const outcome = await forwardInboundToN8n(payload, "gmail");
-      if (outcome === "skipped") {
-        if (ledgerResult.id) {
-          await markInboundEventsStatus(supabase, [ledgerResult.id], "received", "n8n not configured");
-        }
-        await updateGmailBackfillJobProgress(supabase, job.id, {
-          lastError: "n8n_not_configured",
-        });
-        return NextResponse.json(
-          { success: true, claimed: true, job_id: job.id, forwarded, fetched, skipped: true },
-          { status: 200 },
-        );
-      }
-      if (outcome === "forwarded") {
-        forwarded += 1;
-        if (ledgerResult.id) {
-          await markInboundEventsStatus(supabase, [ledgerResult.id], "processing");
-        }
-      } else if (ledgerResult.id) {
-        await markInboundEventsStatus(supabase, [ledgerResult.id], "received", "n8n forward failed");
-      }
+      if (await archiveHistoricalEmail(supabase, credResult.credential, messageId, payload)) archived++;
     }
 
     const done = !nextPageToken;
     await updateGmailBackfillJobProgress(supabase, job.id, {
       pageToken: nextPageToken,
       messagesFetchedDelta: fetched,
-      messagesForwardedDelta: forwarded,
       status: done ? "completed" : "running",
       lastError: null,
     });
@@ -168,7 +127,8 @@ export async function POST(request: Request) {
         claimed: true,
         job_id: job.id,
         fetched,
-        forwarded,
+        forwarded: 0,
+        archived,
         completed: done,
         next_page_token: nextPageToken,
       },
@@ -178,13 +138,12 @@ export async function POST(request: Request) {
     const message = err instanceof Error ? err.message : "backfill_failed";
     await updateGmailBackfillJobProgress(supabase, job.id, {
       messagesFetchedDelta: fetched,
-      messagesForwardedDelta: forwarded,
       pageToken,
       lastError: message,
-      status: message === "gmail_rate_limited" ? "running" : "failed",
+      status: ["gmail_rate_limited", "backfill_yield", "historical_email_archive_failed"].includes(message) ? "running" : "failed",
     });
     return NextResponse.json(
-      { success: false, error: message, job_id: job.id, fetched, forwarded },
+      { success: false, error: message, job_id: job.id, fetched, forwarded: 0, archived },
       { status: message === "gmail_rate_limited" ? 429 : 502 },
     );
   }

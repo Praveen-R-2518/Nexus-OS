@@ -45,6 +45,7 @@ export interface MailboxMessage {
   references: string[];
   inReplyTo: string | null;
   date: string;
+  deliveredAt?: string;
   host: string;
 }
 
@@ -151,6 +152,7 @@ async function parseMailboxMessage(msg: FetchedMail, source: Buffer, host: strin
   const parsed = await simpleParser(source);
   const date = parsed.date instanceof Date && !Number.isNaN(parsed.date.getTime())
     ? parsed.date : msg.internalDate instanceof Date ? msg.internalDate : new Date();
+  const delivered = msg.internalDate ? new Date(msg.internalDate) : null;
   const sender = msg.envelope?.from?.[0];
   return {
     uid: msg.uid,
@@ -161,6 +163,7 @@ async function parseMailboxMessage(msg: FetchedMail, source: Buffer, host: strin
     references: asStringArray(parsed.references),
     inReplyTo: parsed.inReplyTo ?? null,
     date: date.toISOString(),
+    deliveredAt: delivered && Number.isFinite(delivered.getTime()) ? delivered.toISOString() : undefined,
     host,
   };
 }

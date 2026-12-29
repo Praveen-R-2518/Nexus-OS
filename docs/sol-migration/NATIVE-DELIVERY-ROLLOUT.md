@@ -10,12 +10,31 @@ Steps 10–14 build on the scoped inbound ledger and scheduler setup from steps 
 | 13 Reply delivery | Workers record dispatch before contacting the provider. A confirmed rejection or exhausted preparation retry becomes failed. Unknown delivery stays in review. Gmail can confirm an exact Sent-folder message ID when provider access permits. | Run staging sandbox checks, confirm provider permissions and assign someone to review ambiguous outcomes before enabling real sends. |
 | 14 Social publication | Immediate and due posts enter the same queue. Media object version, caption and connected account are pinned per post version and platform. A platform that already published stays complete when another platform fails. | Steps 15–18 supply the [provider adapters and verification procedure](NATIVE-PUBLISHING-AND-CREATIVE.md). Leave the native social queue and Cron off in hosted environments until enabled platforms have been verified. |
 
+## Historical email
+
+Pause mailbox polls and both import timers before applying [the archive migration](../../supabase/migrations/20261201041300_archive_historical_email.sql) and updating the app. This applies even when the legacy timer owns backfill. The migration revokes the old import RPC from the worker role. Keep imports paused if rolling back to an older build that forwards history to live intake.
+
+Gmail backfill stops at the earlier of connection verification and job creation. Both native and legacy mailbox polls compare provider delivery time with the last successful connection verification, falling back to the credential creation time. A reconnect resets that boundary. Mail delivered before the boundary and mail without a reliable timestamp take the archive path. A delayed poll can still process new mail delivered after the boundary.
+
+The archive applies the same noise filter and stores eligible conversations. Its scoped events have `historical = true` and `status = 'processed'`. No classification, embeddings, lead creation, drafting, follow-ups or automatic replies run for these events. Native imports save the result and checkpoint in one transaction. A repeated poll or import reuses the original account and message identity. Existing jobs and conversations retain their state.
+
+Before resuming, review any pre-upgrade inbound backlog, held intents, drafts, follow-ups and outbound jobs for older messages. Earlier imports had no reliable origin marker. Treat unbound legacy cursors as requiring review. Verify a mixed page in staging and confirm that only new mail enters live intake. Keep the two owners mutually exclusive.
+
 ## Verify locally
 
 Use a disposable local PostgreSQL admin connection. The regression creates and drops a fresh database and uses the actual worker migrations, multiple independent sessions and fixture transports.
 
 ```sh
 NATIVE_DELIVERY_TEST_DATABASE_URL=postgresql://localhost:55441/postgres npm run test:native-delivery
+```
+
+The PR gate runs the complete suite against a disposable PostgreSQL 17 service. To reproduce it with a fresh local cluster, use the same local admin URL for all three database suites. The delivery test also executes the timer and native intake SQL regressions.
+
+```sh
+export NATIVE_DELIVERY_TEST_DATABASE_URL=postgresql://localhost:55441/postgres
+export NATIVE_SOCIAL_TEST_DATABASE_URL="$NATIVE_DELIVERY_TEST_DATABASE_URL"
+export FOLLOWUP_TEST_DATABASE_URL="$NATIVE_DELIVERY_TEST_DATABASE_URL"
+CHANNEL_SENDER_TRANSPORT=sandbox npm run test:native
 ```
 
 The app can accept a legacy browser request without a draft version and uses the server's observed version for the transaction. Current clients submit the version shown to the user. Social publishing keeps the existing organization scope. The native queue requires media under that organization's post-media path. The provider contract supplies the media path and stored version so adapters can prepare the approved object before dispatch.

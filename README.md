@@ -446,10 +446,10 @@ nexus-os/
 │   └── api/                  # REST routes (conversations, approval, metrics, …)
 ├── components/               # UI shell, auth, signup steps
 ├── lib/                      # Supabase clients, queries, encryption, API security
+│   └── native-inbound/       # Shared mail parsers, noise filtering, history and live intake
 ├── ai_prompts/               # GPT-4o classification & reply prompts
 ├── n8n_logic/                # Code nodes + workflow exports
 │   ├── exports/              # Importable n8n JSON (WF0a)
-│   ├── noise_filter.js       # Zero-cost pre-filter
 │   ├── workflow_2_classification.js
 │   ├── workflow_3_agent.js
 │   └── workflow_4_buy_back_report.js

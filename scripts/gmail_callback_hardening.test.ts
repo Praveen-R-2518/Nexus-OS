@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import Module from "node:module";
+import type { GmailCallbackDeps } from "../app/api/gmail/callback/handler";
 
 // The OAuth state is HMAC-signed with ENCRYPTION_KEY; set it before the
 // handler/helpers are imported so encode/decode share the same key.
@@ -116,7 +117,7 @@ function fakeSupabase(opts: {
   return api;
 }
 
-function baseDeps(overrides: Partial<Parameters<typeof handleGmailOAuthCallback>[1]> = {}) {
+function baseDeps(overrides: Partial<GmailCallbackDeps> = {}) {
   let enqueued = 0;
   return {
     createSupabase: () => fakeSupabase({ user: { id: USER } }) as any,

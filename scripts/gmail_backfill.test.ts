@@ -30,114 +30,17 @@ const store: Record<string, Row[]> = {
       created_at: new Date().toISOString(),
     },
   ],
-  gmail_credentials: [
-    {
-      id: "cred-1",
-      workspace_id: WS,
-      team_id: TEAM,
-      email_address: "inbox@test.dev",
-      access_token_encrypted: "enc-at",
-      refresh_token_encrypted: "enc-rt",
-      token_expiry: new Date(Date.now() + 3_600_000).toISOString(),
-      credential_type: "oauth",
-      status: "connected",
-      sync_enabled: true,
-      updated_at: new Date().toISOString(),
-    },
-  ],
 };
 
 const forwards: unknown[] = [];
+const archives: Record<string, unknown>[] = [];
 
 function makeClient() {
   return {
-    from(table: string) {
-      const rows = (store[table] ??= []);
-      return {
-        select() {
-          const qb: any = {
-            _filters: [] as Array<[string, unknown]>,
-            _in: [] as Array<[string, unknown[]]>,
-            eq(col: string, val: unknown) {
-              qb._filters.push([col, val]);
-              return qb;
-            },
-            in(col: string, vals: unknown[]) {
-              qb._in.push([col, vals]);
-              return qb;
-            },
-            order() {
-              return qb;
-            },
-            limit() {
-              return qb;
-            },
-            maybeSingle() {
-              let res = rows.filter((r) =>
-                qb._filters.every(([c, v]) => r[c] === v) &&
-                qb._in.every(([c, a]) => a.includes(r[c])),
-              );
-              return Promise.resolve({ data: res[0] ?? null, error: null });
-            },
-          };
-          return qb;
-        },
-        insert(row: Record<string, unknown>) {
-          return {
-            select() {
-              return {
-                maybeSingle() {
-                  const id = `job-${rows.length + 1}`;
-                  rows.push({ id, ...row } as Row);
-                  return Promise.resolve({ data: { id }, error: null });
-                },
-              };
-            },
-          };
-        },
-        // Minimal upsert for `recordInboundEvent` (Task A.1 ledger write): dedups on the
-        // onConflict columns, honoring ignoreDuplicates the same way the real table's unique
-        // index does.
-        upsert(row: Record<string, unknown>, opts?: { onConflict?: string; ignoreDuplicates?: boolean }) {
-          return {
-            select(_cols: string) {
-              const conflictCols = (opts?.onConflict ?? "id").split(",");
-              const existing = rows.find((r) =>
-                conflictCols.every((c) => r[c] === (row as Record<string, unknown>)[c]),
-              );
-              if (existing) {
-                if (opts?.ignoreDuplicates) return Promise.resolve({ data: [], error: null });
-                Object.assign(existing, row);
-                return Promise.resolve({ data: [{ ...existing }], error: null });
-              }
-              const id = `row-${rows.length + 1}`;
-              const newRow = { id, ...row } as Row;
-              rows.push(newRow);
-              return Promise.resolve({ data: [{ ...newRow }], error: null });
-            },
-          };
-        },
-        update(patch: Record<string, unknown>) {
-          return {
-            eq(col: string, val: unknown) {
-              return {
-                in(col2: string, vals: unknown[]) {
-                  for (const r of rows) {
-                    if (r[col] === val && vals.includes(r[col2])) Object.assign(r, patch);
-                  }
-                  return Promise.resolve({ data: null, error: null });
-                },
-              };
-            },
-            in(col: string, vals: unknown[]) {
-              for (const r of rows) {
-                if (vals.includes(r[col])) Object.assign(r, patch);
-              }
-              return Promise.resolve({ data: null, error: null });
-            },
-          };
-        },
-      };
+    rpc(name: string, args: Record<string, unknown>) {
+      assert(name === "archive_historical_email", "only archive RPC is allowed");
+      archives.push(args);
+      return { abortSignal: async () => ({ data: true, error: null }) };
     },
   };
 }
@@ -182,6 +85,8 @@ moduleWithLoad._load = function (this: unknown, ...args: unknown[]) {
           teamId: (job.team_id as string | null) ?? null,
           status: "running",
           afterDate: job.after_date as string,
+          createdAt: job.created_at,
+          credentialId: "cred-1",
           pageToken: (job.page_token as string | null) ?? null,
           messagesFetched: Number(job.messages_fetched ?? 0),
           messagesForwarded: Number(job.messages_forwarded ?? 0),
@@ -203,10 +108,10 @@ moduleWithLoad._load = function (this: unknown, ...args: unknown[]) {
   if (request.includes("lib/gmail/backfill")) {
     return {
       DEFAULT_BATCH_SIZE: 50,
-      listGmailMessageIds: async () => ({
-        messageIds: ["msg-1"],
-        nextPageToken: null,
-      }),
+      listGmailMessageIds: async (_token: string, input: { beforeDate?: string }) => {
+        assert(input.beforeDate === store.gmail_backfill_jobs[0].created_at, "fixed import upper bound");
+        return { messageIds: ["msg-1"], nextPageToken: null };
+      },
       fetchGmailMessage: async () => ({
         id: "msg-1",
         threadId: "thread-1",
@@ -245,7 +150,7 @@ moduleWithLoad._load = function (this: unknown, ...args: unknown[]) {
 };
 
 process.env.N8N_INGEST_TOKEN = TOKEN;
-process.env.N8N_WEBHOOK_BASE_URL = "https://knurdz3o.app.n8n.cloud";
+process.env.N8N_WEBHOOK_BASE_URL = "https://n8n.invalid";
 
 async function post(body?: Record<string, unknown>) {
   const { POST } = await import("@/app/api/internal/n8n/gmail-backfill/route");
@@ -266,13 +171,15 @@ async function run() {
   assert(res.status === 200, `expected 200, got ${res.status}`);
   const json = await res.json();
   assert(json.success === true, JSON.stringify(json));
-  assert(json.forwarded === 1, JSON.stringify(json));
+  assert(json.forwarded === 0 && json.archived === 1, JSON.stringify(json));
   assert(json.completed === true, JSON.stringify(json));
-  assert(forwards.length === 1, "should forward one message");
+  assert(forwards.length === 0, "history must never reach the live n8n webhook");
+  assert(archives.length === 1 && archives[0].p_account === "cred-1", "archive for the bound mailbox");
+  assert(archives[0].p_provider_id === "msg-1" && archives[0].p_normalized, "store normalized conversation");
 
   const job = store.gmail_backfill_jobs.find((j) => j.id === "job-1");
   assert(job?.status === "completed", `job status=${job?.status}`);
-  assert(Number(job?.messages_forwarded) === 1, "job forwarded count");
+  assert(Number(job?.messages_forwarded) === 0, "job forwarded count");
 
   const bad = await post({ workspace_id: "00000000-0000-4000-8000-000000000000" });
   const badJson = await bad.json();

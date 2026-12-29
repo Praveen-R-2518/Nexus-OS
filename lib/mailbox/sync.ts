@@ -1,5 +1,6 @@
 import "server-only";
 
+import { archiveHistoricalEmail, predatesConnection } from "@/lib/native-inbound/history";
 import { createServerClient } from "@/lib/supabase";
 import { getWorkspaceMailboxCredential } from "@/lib/mailbox/credentials";
 import { fetchMailboxMessages, mailboxMessageToIntakePayload } from "@/lib/mailbox/imap";
@@ -101,7 +102,7 @@ export async function runMailboxSync(
     };
     processed.push(outcome);
 
-    const credResult = await deps.resolveCredential(supabase, row.workspace_id);
+    const credResult = await deps.resolveCredential(supabase, row.workspace_id, row.id);
     if (!credResult.ok || !credResult.credential || !credResult.credential.imap) {
       outcome.error = credResult.error ?? "no_imap_endpoint";
       await supabase
@@ -127,6 +128,10 @@ export async function runMailboxSync(
         outcome.fetched += 1;
         const payload = deps.toPayload(message, credential.emailAddress);
         if (!payload) continue;
+        if (predatesConnection(credential, message.deliveredAt)) {
+          await archiveHistoricalEmail(supabase, credential, payload.headers["message-id"], payload);
+          continue;
+        }
 
         // Persist-before-forward: mirror the Gmail worker's durable ledger so a message is never lost
         // to a crashed/timed-out forward, and re-fetches of the same Message-ID (day-granular `since`

@@ -1,5 +1,6 @@
 import "server-only";
 
+import { archiveHistoricalEmail, predatesConnection } from "@/lib/native-inbound/history";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getWorkspaceMailboxCredential } from "./credentials";
 import { fetchNativeMailboxPage, mailboxMessageToIntakePayload } from "./imap";
@@ -25,7 +26,7 @@ export async function runNativeMailboxSync(supabase: SupabaseClient, deps = serv
     let validity: string | null = null;
     let lastUid = 0;
     let recoverySince: string | null = null;
-    let events: Array<{ id: string; payload: ReturnType<typeof mailboxMessageToIntakePayload> }> = [];
+    const events: Array<{ id: string; payload: ReturnType<typeof mailboxMessageToIntakePayload> }> = [];
     let failure: string | null = null;
 
     try {
@@ -40,14 +41,19 @@ export async function runNativeMailboxSync(supabase: SupabaseClient, deps = serv
       validity = page.validity;
       lastUid = page.lastUid;
       recoverySince = page.recoverySince;
-      events = page.messages.map((message) => {
+      for (const message of page.messages) {
         const payload = mailboxMessageToIntakePayload(message, credential.emailAddress);
         if (!payload) throw new Error("invalid_message");
         payload.textPlain = payload.textPlain.slice(0, 20_000);
         if (Buffer.byteLength(JSON.stringify(payload)) > 256 * 1024) throw new Error("message_too_large");
-        return { id: payload.headers["message-id"].length > 256
-          ? `uid:${page.validity}:${message.uid}` : payload.headers["message-id"], payload };
-      });
+        const id = payload.headers["message-id"].length > 256
+          ? `uid:${page.validity}:${message.uid}` : payload.headers["message-id"];
+        if (predatesConnection(credential, message.deliveredAt)) {
+          await archiveHistoricalEmail(supabase, credential, id, payload);
+        } else {
+          events.push({ id, payload });
+        }
+      }
     } catch (error) {
       failure = error instanceof Error && ["credential_unavailable", "account_changed", "destination_denied"].includes(error.message)
         ? error.message : "sync_failed";

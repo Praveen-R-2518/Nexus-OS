@@ -18,26 +18,27 @@ function stripTenantResolverForN8n() {
   return `${src.trim()}\n`;
 }
 
-function stripForN8nCodeNode(filePath) {
-  let src = fs.readFileSync(filePath, "utf8");
-  // Drop file-level block comment (first /** ... */ only)
-  src = src.replace(/^\/\*\*[\s\S]*?\*\/\s*/, "");
-  // Remove Node export tail
-  src = src.replace(
-    /\nif \(typeof module !== "undefined" && module\.exports\) \{[\s\S]*$/,
-    "\n",
-  );
-  // Normalizer: unwrap guarded entry for n8n (keep try/catch)
-  src = src.replace(
-    /\nif \(typeof \$input !== "undefined"\) \{\n\s*try \{\n\s*return \$input\.all\(\)\.map\(\(\{ json \}\) => \(\{ json: normalizeItem\(json\) \}\)\);\n\s*\} catch \(error\) \{\n\s*return \[\n\s*\{\n\s*json: \{\n\s*error: error\.message,\n\s*node: "MultiChannelNormalizer",\n\s*timestamp: new Date\(\)\.toISOString\(\),\n\s*\},\n\s*\},\n\s*\];\n\s*\}\n\}\n/,
-    "\ntry {\n  return $input.all().map(({ json }) => ({\n    json: normalizeItem(json),\n  }));\n} catch (error) {\n  return [\n    {\n      json: {\n        error: error.message,\n        node: \"MultiChannelNormalizer\",\n        timestamp: new Date().toISOString(),\n      },\n    },\n  ];\n}\n",
-  );
-  // Noise filter: unwrap guarded entry for n8n (keep try/catch)
-  src = src.replace(
-    /\nif \(typeof \$input !== "undefined"\) \{\n\s*try \{\n\s*return \$input\.all\(\)\.map\(\(\{ json \}\) => evaluateNoiseFilter\(json\)\);\n\s*\} catch \(error\) \{\n\s*return \[\n\s*\{\n\s*json: \{\n\s*error: error\.message,\n\s*node: "NoiseFilter",\n\s*timestamp: new Date\(\)\.toISOString\(\),\n\s*\},\n\s*\},\n\s*\];\n\s*\}\n\}\n/,
-    "\ntry {\n  return $input.all().map(({ json }) => evaluateNoiseFilter(json));\n} catch (error) {\n  return [\n    {\n      json: {\n        error: error.message,\n        node: \"NoiseFilter\",\n        timestamp: new Date().toISOString(),\n      },\n    },\n  ];\n}\n",
-  );
-  return src.trim() + "\n";
+// Keep n8n's top-level returns in the generated Code nodes only. The app and
+// the legacy workflow share the same dependency-free parsing/filtering rules.
+function intakeCodeNode(file, node, expression) {
+  const src = fs.readFileSync(path.join(root, "lib/native-inbound", file), "utf8");
+  const rules = src.replace(/^\/\*\*[\s\S]*?\*\/\s*/, "").split("\nmodule.exports =")[0].trimEnd();
+  return `${rules}
+
+${node === "NoiseFilter" ? "// --- n8n entrypoint ---\n" : ""}try {
+  return $input.all().map(({ json }) => ${expression});
+} catch (error) {
+  return [
+    {
+      json: {
+        error: error.message,
+        node: "${node}",
+        timestamp: new Date().toISOString(),
+      },
+    },
+  ];
+}
+`;
 }
 
 const tenantRouteExtractJs =
@@ -203,7 +204,7 @@ function sticky(content, position, height = 380) {
       height,
       width: 400,
     },
-    id: uuid(Math.floor(Math.random() * 1e9) % 1000000),
+    id: uuid(82913), // Preserve the checked-in WF0a sticky note ID across builds.
     name: "Sticky Note",
     type: "n8n-nodes-base.stickyNote",
     typeVersion: 1,
@@ -409,8 +410,8 @@ function workflowTemplate(name, nodes, connections) {
   };
 }
 
-const normalizerJs = stripForN8nCodeNode(path.join(n8nLogic, "multi_channel_normalizer.js"));
-const noiseJs = stripForN8nCodeNode(path.join(n8nLogic, "noise_filter.js"));
+const normalizerJs = intakeCodeNode("multi_channel_normalizer.js", "MultiChannelNormalizer", "({\n    json: normalizeItem(json),\n  })");
+const noiseJs = intakeCodeNode("noise_filter.js", "NoiseFilter", "evaluateNoiseFilter(json)");
 
 function wf2TriggerBody(sourceNodeName, includeLeadId) {
   const leadLine = includeLeadId

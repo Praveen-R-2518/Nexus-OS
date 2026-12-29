@@ -187,7 +187,7 @@ const require = createRequire(import.meta.url);
 
   // ---------------------------------------------------------------------------------------------
   // C. Normalizer canonical output per platform.
-  const normalizer = require("../n8n_logic/multi_channel_normalizer.js");
+  const normalizer = require("../lib/native-inbound/multi_channel_normalizer.js");
   const tenantEnvelope = { team_id: TEAM_WA, workspace_id: WS_WA };
 
   const waNorm = normalizer.normalizeItem({ ...waFixture, _tenant: tenantEnvelope });

@@ -1,5 +1,6 @@
 import "server-only";
 
+import { importCutoff, normalizeHistory } from "@/lib/native-inbound/history";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { fetchGmailMessage, gmailMessageToIntakePayload, listGmailMessageIds } from "./backfill";
 import { getWorkspaceGmailCredential } from "./credentials";
@@ -40,7 +41,7 @@ export async function runNativeGmailBackfill(supabase: SupabaseClient, deps = se
       let remaining = job.remaining;
       if (remaining === null) {
         const page = await deps.list(account.accessToken, {
-          afterDate: job.after_date, beforeDate: job.created_at, pageToken: job.page_token,
+          afterDate: job.after_date, beforeDate: importCutoff(account, job.created_at), pageToken: job.page_token,
           maxResults: 10, signal: signal(),
         });
         if (page.nextPageToken && page.nextPageToken === job.page_token) throw new Error("gmail_invalid_page");
@@ -67,7 +68,7 @@ export async function runNativeGmailBackfill(supabase: SupabaseClient, deps = se
           if (Buffer.byteLength(JSON.stringify(payload)) > 256 * 1024) throw new Error("import_retry");
         }
         const saved = await supabase.rpc("record_native_gmail_import", {
-          ...args, p_message: id, p_payload: payload,
+          ...args, p_message: id, p_payload: payload, p_normalized: payload ? normalizeHistory(payload) : null,
         }).abortSignal(signal());
         if (saved.error) throw new Error("import_retry");
         if (!saved.data) throw new Error("credential_unavailable");

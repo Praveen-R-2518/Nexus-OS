@@ -93,6 +93,7 @@ function fakeSupabase(rows: CredRow[], selectError: string | null = null) {
 const GOOD_CRED = {
   ok: true,
   credential: {
+    connectedAt: "2025-01-01T00:00:00Z",
     id: "cred-1",
     workspaceId: "ws-1",
     teamId: "team-1",
@@ -155,6 +156,33 @@ async function run() {
     assert.equal(res.status, 200);
     assert.deepEqual(res.body.processed, []);
     ok("no credentials -> empty run");
+  }
+
+  {
+    const { client, inboundEvents } = fakeSupabase([{ id: "cred-1", workspace_id: "ws-1", last_synced_at: null }]);
+    const archived: string[] = [];
+    client.rpc = (name: string, args: { p_provider_id: string }) => {
+      assert.equal(name, "archive_historical_email");
+      archived.push(args.p_provider_id);
+      return { abortSignal: async () => ({ data: true, error: null }) };
+    };
+    const forwarded: unknown[] = [];
+    const response = await runGmailSync({
+      createSupabase: () => client,
+      resolveCredential: async () => GOOD_CRED,
+      listMessages: async () => ({ messageIds: ["old", "new"], nextPageToken: null }),
+      fetchMessage: async (_token, id) => ({
+        ...messageFor(id), internalDate: String(Date.parse(id === "old" ? "2024-12-31" : "2025-01-01")),
+      }),
+      forward: async (payload) => { forwarded.push(payload); return "forwarded"; },
+      now: Date.now,
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(archived, ["old"]);
+    assert.equal(forwarded.length, 1);
+    assert.equal(inboundEvents.length, 1);
+    assert.match(String(inboundEvents[0].external_message_id), /new@/);
+    ok("only mail delivered since connection enters the live ledger and webhook");
   }
 
   // 2) Happy path: two new messages fetched + forwarded, last_synced_at updated
@@ -309,7 +337,7 @@ async function run() {
     ok("ledger dedup prevents double-forward across sync passes");
   }
 
-  console.log(`\ngmail_sync: ${passed}/7 checks passed`);
+  console.log(`\ngmail_sync: ${passed}/8 checks passed`);
 }
 
 run().catch((e) => {

@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const tenant = require("../n8n_logic/tenant_route_resolver.js");
-const normalizer = require("../n8n_logic/multi_channel_normalizer.js");
+const normalizer = require("../lib/native-inbound/multi_channel_normalizer.js");
 const dedup = require("../n8n_logic/deduplication_lookup.js");
 
 const TEAM = "f47ac10b-58cc-4372-a567-0e02b2c3d479";

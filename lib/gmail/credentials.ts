@@ -22,6 +22,7 @@ export interface ResolvedGmailCredential {
   workspaceId: string;
   teamId: string | null;
   emailAddress: string;
+  connectedAt?: string | null;
   accessToken: string;
   tokenExpiry: string;
 }
@@ -44,6 +45,8 @@ type CredentialRow = {
   workspace_id: string;
   team_id: string | null;
   email_address: string;
+  last_verified_at: string | null;
+  created_at: string | null;
   access_token_encrypted: string | null;
   refresh_token_encrypted: string | null;
   token_expiry: string | null;
@@ -115,7 +118,7 @@ export async function getWorkspaceGmailCredential(
   let query = supabase
     .from("gmail_credentials")
     .select(
-      "id, workspace_id, team_id, email_address, access_token_encrypted, refresh_token_encrypted, token_expiry",
+      "id, workspace_id, team_id, email_address, last_verified_at, created_at, access_token_encrypted, refresh_token_encrypted, token_expiry",
     )
     .eq("workspace_id", workspaceId)
     .eq("credential_type", "oauth")
@@ -190,6 +193,7 @@ export async function getWorkspaceGmailCredential(
       workspaceId: cred.workspace_id,
       teamId: cred.team_id,
       emailAddress: cred.email_address,
+      connectedAt: cred.last_verified_at ?? cred.created_at,
       accessToken,
       tokenExpiry,
     },

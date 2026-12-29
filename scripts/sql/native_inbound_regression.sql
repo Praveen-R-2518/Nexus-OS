@@ -111,8 +111,10 @@ begin
 
   event_a := public.record_scoped_inbound_event('instagram', account_a, 'message-2', '{}');
   token := (public.claim_native_inbound(array['instagram'], event_a)->>'token')::uuid;
-  if not public.finish_native_intake(event_a, token, normalized)
-    or not exists (select 1 from public.scoped_inbound_events where id = event_a and lead_id = lead_a) then
+  -- Read the committed stage in a new statement. SQL may evaluate an EXISTS
+  -- subquery before the volatile function in the same boolean expression.
+  if not public.finish_native_intake(event_a, token, normalized) then raise exception 'Append intake failed'; end if;
+  if not exists (select 1 from public.scoped_inbound_events where id = event_a and lead_id = lead_a) then
     raise exception 'Existing lead was not appended to';
   end if;
   token := (public.claim_native_inbound(array['instagram'])->>'token')::uuid;
@@ -120,7 +122,8 @@ begin
   claim := public.claim_native_inbound(array['instagram']);
   update public.business_profiles set approval_mode = 'approval_queue' where team_id = a;
   if not public.finish_native_draft(event_a, (claim->>'token')::uuid, draft, claim->'policy')
-    or exists (select 1 from public.scoped_inbound_events where id = event_a and held_outbound_intent is not null)
+    then raise exception 'Append draft failed'; end if;
+  if exists (select 1 from public.scoped_inbound_events where id = event_a and held_outbound_intent is not null)
     then raise exception 'A policy change still allowed an auto-send intent'; end if;
 
   insert into public.gmail_credentials (id,team_id,workspace_id,credential_type,status,email_address,imap_username,imap_password_encrypted)

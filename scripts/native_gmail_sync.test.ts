@@ -10,6 +10,14 @@ loader._load = function (...args: unknown[]) {
 };
 
 async function main() {
+  const { predatesConnection, importCutoff } = await import("../lib/native-inbound/history");
+  const account = { id: "a", teamId: "t", workspaceId: "w", connectedAt: "2026-12-01T00:00:00Z" };
+  assert.equal(importCutoff(account, "2026-12-01T00:00:05Z"), account.connectedAt);
+  assert.equal(importCutoff(account, "2026-11-30T00:00:00Z"), "2026-11-30T00:00:00Z");
+  assert.equal(predatesConnection(account, account.connectedAt), false);
+  assert.equal(predatesConnection(account, undefined), true);
+  assert.equal(predatesConnection(account, "invalid"), true);
+  assert.equal(predatesConnection({ ...account, connectedAt: null }, account.connectedAt), true);
   const { runNativeGmailSync } = await import("../lib/gmail/native-sync");
   const { listGmailMessageIds, fetchGmailMessage } = await import("../lib/gmail/backfill");
   const originalFetch = async (url: string | URL | Request) => {
@@ -90,7 +98,7 @@ async function main() {
       assert.equal(workspace, state.workspace_id);
       return { ok: true, credential: {
         id: state.credential_id, workspaceId: state.workspace_id, teamId: state.team_id,
-        emailAddress: state.account_email, accessToken: "fixture", tokenExpiry: "",
+        connectedAt: "2026-12-01T00:00:00Z", emailAddress: state.account_email, accessToken: "fixture", tokenExpiry: "",
       } };
     },
     list: async (_token: string, args: Parameters<typeof listGmailMessageIds>[1]) => {
@@ -113,7 +121,7 @@ async function main() {
         breakAfterFirst = false;
         now += 46_000;
       }
-      return { id, threadId: "thread", payload: { headers: [{ name: "Subject", value: "Please send prices" }] } };
+      return { id, internalDate: String(now), threadId: "thread", payload: { headers: [{ name: "Subject", value: "Please send prices" }] } };
     },
     wake: async () => undefined,
     now: () => now,

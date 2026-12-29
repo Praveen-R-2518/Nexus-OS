@@ -63,7 +63,7 @@
  * return [{ json: { action: 'create_new_lead', normalized } }];
  * ```
  *
- * @see {@link ./multi_channel_normalizer.js}
+ * @see {@link ../lib/native-inbound/multi_channel_normalizer.js}
  */
 
 const UUID_RE =

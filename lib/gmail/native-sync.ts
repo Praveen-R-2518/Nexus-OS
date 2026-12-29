@@ -1,5 +1,6 @@
 import "server-only";
 
+import { archiveHistoricalEmail, predatesConnection } from "@/lib/native-inbound/history";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { fetchGmailMessage, gmailMessageToIntakePayload, listGmailMessageIds } from "./backfill";
 import { getWorkspaceGmailCredential } from "./credentials";
@@ -82,8 +83,11 @@ export async function runNativeGmailSync(supabase: SupabaseClient, deps: typeof 
           payload.textPlain = payload.textPlain.slice(0, 20_000);
           if (Buffer.byteLength(JSON.stringify(payload), "utf8") > MAX_PAYLOAD_BYTES) throw new Error("message_too_large");
         }
+        const historical = payload && predatesConnection(account, message?.internalDate ? payload.date : undefined);
+        if (historical) await archiveHistoricalEmail(supabase, account, id, payload);
+        // A retry after an interrupted checkpoint reuses the terminal archive row.
         const written = await supabase.rpc("record_native_gmail_message", {
-          ...args, p_message_id: id, p_payload: payload,
+          ...args, p_message_id: id, p_payload: historical ? null : payload,
         }).abortSignal(signal());
         if (written.error || !written.data) throw new Error("message_record_failed");
         if (written.data.event_id) {

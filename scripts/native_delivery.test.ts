@@ -16,7 +16,7 @@ if (!baseUrl || !["127.0.0.1", "localhost"].includes(new URL(baseUrl).hostname))
   throw new Error("Set NATIVE_DELIVERY_TEST_DATABASE_URL to a disposable local PostgreSQL admin connection.");
 }
 
-const rpcJson = new Set(["p_ids", "p_payload", "p_events", "p_sender"]);
+const rpcJson = new Set(["p_ids", "p_payload", "p_normalized", "p_events", "p_sender"]);
 const rpcClient = (db: Client) => ({
   rpc(name: string, parameters: Record<string, unknown> = {}) {
     const entries = Object.entries(parameters);
@@ -36,6 +36,7 @@ const rpcClient = (db: Client) => ({
 }) as unknown as SupabaseClient;
 
 async function main() {
+  const { runNativeGmailSync } = await import("../lib/gmail/native-sync");
   const { runNativeGmailBackfill } = await import("../lib/gmail/native-backfill");
   const { runNativeMailboxSync } = await import("../lib/mailbox/native-sync");
   const { resolveMailboxDestination } = await import("../lib/mailbox/destination");
@@ -55,20 +56,25 @@ async function main() {
     await db.query(await readFile("scripts/sql/native_delivery_test_schema.sql", "utf8"));
     for (const migration of [
       "20260713170000_gmail_backfill_jobs.sql",
+      "20261201040000_people_scheduler_claims.sql",
+      "20261201040100_daily_report_scheduler.sql",
       "20261201040300_scoped_inbound_events.sql",
+      "20261201040400_native_inbound_pipeline.sql",
+      "20261201040500_gmail_sync_resume.sql",
       "20261201040700_native_mailbox_imports.sql",
       "20261201040800_native_outbound_queue.sql",
       "20261201040900_social_publication_jobs.sql",
       "20261201041000_native_delivery_schedulers.sql",
+      "20261201041300_archive_historical_email.sql",
     ]) {
-      if (migration.startsWith("20261201040700")) {
-        await db.query(`alter table public.scoped_inbound_events
-          add column conversation_id uuid, add column held_outbound_intent jsonb;
-          grant select, insert, update on public.gmail_backfill_jobs to service_role`);
-      }
       await db.query(await readFile(`supabase/migrations/${migration}`, "utf8")).catch((error) => {
         throw new Error(`Migration failed: ${migration}`, { cause: error });
       });
+    }
+    await db.query("grant select, insert, update on public.gmail_backfill_jobs to service_role");
+    for (const suite of ["workflow_migration_regression", "native_inbound_regression"]) {
+      const sql = await readFile(`scripts/sql/${suite}.sql`, "utf8");
+      await db.query(sql.replace(/^\\set ON_ERROR_STOP on$/m, ""));
     }
     await first.connect();
     await second.connect();
@@ -119,7 +125,7 @@ async function main() {
     const gmailServices: NonNullable<Parameters<typeof runNativeGmailBackfill>[1]> = {
       now: Date.now,
       credential: async () => ({ ok: true, credential: {
-        id: gmail, emailAddress: gmailEmail, teamId: a.team, workspaceId: a.ws, accessToken: "fixture", tokenExpiry: "2030-01-01T00:00:00Z",
+        connectedAt: "2026-12-01T00:00:00Z", id: gmail, emailAddress: gmailEmail, teamId: a.team, workspaceId: a.ws, accessToken: "fixture", tokenExpiry: "2030-01-01T00:00:00Z",
       } }),
       list: async () => { requested++; return { messageIds: ["live","historical"], nextPageToken: null }; },
       fetch: async (_token, id) => {
@@ -127,8 +133,9 @@ async function main() {
           fail = false;
           throw new Error("fixture interrupted");
         }
-        return { id, threadId: id, payload: {
-          mimeType: "text/plain", body: { data: Buffer.from("fixture").toString("base64url") },
+        const time = id === "new-mail" ? "2026-12-01T00:01:00Z" : "2026-11-30T23:59:00Z";
+        return { id, internalDate: String(Date.parse(time)), threadId: id, payload: {
+          mimeType: "text/plain", body: { data: Buffer.from("Please send a price estimate for our project.").toString("base64url") },
           headers: [{ name: "From", value: "sender@example.test" }],
         } };
       },
@@ -139,6 +146,60 @@ async function main() {
     assert.equal((await runNativeGmailBackfill(rpc, gmailServices)).completed, true);
     assert.equal(requested, 1);
     assert.equal((await row("select count(*)::int as count from scoped_inbound_events where channel='gmail'")).count, 2);
+
+    const archived = await row("select * from scoped_inbound_events where provider_event_id='historical'");
+    assert.equal(archived.historical, true);
+    assert.equal(archived.status, "processed");
+    assert.equal(archived.stage, "intake");
+    assert.equal(archived.held_outbound_intent, null);
+    assert.ok(archived.conversation_id);
+    assert.equal((await row("select customer_email from conversations where id=$1", [archived.conversation_id])).customer_email,
+      "sender@example.test");
+    // A live-first overlap retains its original job. History-first overlap cannot wake the AI worker.
+    const existing = await row("select * from scoped_inbound_events where provider_event_id='live'");
+    assert.equal(existing.historical, false);
+    assert.equal(existing.status, "received");
+    const replay = await call("record_scoped_inbound_event", {
+      p_channel: "gmail", p_account: gmail, p_provider_event_id: "historical", p_payload: {},
+    });
+    assert.equal(replay, archived.id);
+    assert.equal(await call("claim_native_inbound", { p_channels: ["gmail"], p_event_id: replay }), null);
+    const archiveArgs = {
+      p_team: a.team, p_workspace: a.ws, p_account: gmail, p_channel: "gmail",
+      p_provider_id: "historical", p_payload: archived.raw_payload, p_normalized: null,
+    };
+    assert.equal(await call("archive_historical_email", archiveArgs), false);
+    assert.equal(await call("archive_historical_email", { ...archiveArgs, p_provider_id: "noise" }), false);
+    await db.query(`insert into inbound_events (platform,external_message_id,team_id,workspace_id,raw_payload,status)
+      values ('gmail',$1,$2,$3,$4,'processed')`,
+    [archived.raw_payload.headers["message-id"], a.team, a.ws, archived.raw_payload]);
+    assert.equal(await call("archive_historical_email", { ...archiveArgs, p_provider_id: "legacy" }), false);
+    assert.equal(await row("select id from scoped_inbound_events where provider_event_id='legacy'"), undefined);
+    await assert.rejects(call("archive_historical_email", {
+      ...archiveArgs, p_team: b.team, p_workspace: b.ws, p_provider_id: "other-team",
+    }), /Mailbox unavailable/);
+    assert.equal((await row("select count(*)::int n from conversations")).n, 1);
+    assert.equal((await row("select count(*)::int n from leads")).n, 0);
+    assert.equal((await row("select count(*)::int n from reply_drafts")).n, 0);
+    assert.equal((await row("select count(*)::int n from followups")).n, 0);
+    assert.equal((await row("select count(*)::int n from outbound_jobs")).n, 0);
+    assert.equal(await call("next_held_outbound_intent"), null);
+    assert.equal((await row(`select has_function_privilege('authenticated',
+      'public.archive_historical_email(uuid,uuid,uuid,text,text,jsonb,jsonb)','execute') or
+      has_function_privilege('service_role','public.record_native_gmail_import(uuid,uuid,text,jsonb)','execute') as allowed`)).allowed, false);
+
+    const wakes: string[] = [];
+    const sync = await runNativeGmailSync(rpc, {
+      ...gmailServices,
+      list: async () => ({ messageIds: ["historical", "old-mail", "new-mail"], nextPageToken: null }),
+      wake: async (_db, _channel, id) => { wakes.push(id); },
+    });
+    assert.equal(sync.errors, 0);
+    assert.equal((await row("select status from scoped_inbound_events where provider_event_id='old-mail'")).status, "processed");
+    assert.equal((await row("select count(*)::int n from conversations")).n, 2);
+    const liveMail = await row("select * from scoped_inbound_events where provider_event_id='new-mail'");
+    assert.equal(liveMail.status, "received");
+    assert.deepEqual(wakes, [liveMail.id]);
 
     const revoked = await row(`insert into gmail_backfill_jobs(workspace_id,team_id,after_date)
       values ($1,$2,now() - interval '90 days') returning id`, [a.ws,a.team]);
@@ -163,7 +224,7 @@ async function main() {
     const mailboxServices: NonNullable<Parameters<typeof runNativeMailboxSync>[1]> = {
       now: Date.now,
       credential: async (_supabase, id, credential) => ({ ok: true, credential: {
-        id: credential!, teamId: id === a.ws ? a.team : b.team, workspaceId: id, emailAddress: "mail@example.test",
+        connectedAt: "2026-12-01T00:00:00Z", id: credential!, teamId: id === a.ws ? a.team : b.team, workspaceId: id, emailAddress: "mail@example.test",
         smtp: null, imap: { host: "imap.example.test", port: 993, tls: true, user: credential!, pass: "fixture" },
       } }),
       page: async (endpoint, opts) => {
@@ -175,7 +236,8 @@ async function main() {
         const lastUid = reset ? 1 : opts.lastUid + 1;
         return { validity, lastUid, recoverySince: null, messages: [{
           uid: lastUid, messageId: "<same@example.test>", subject: "Fixture", from: "send@example.test",
-          textPlain: "Body", references: [], inReplyTo: null, date: new Date().toISOString(), host: endpoint.host,
+          deliveredAt: endpoint.user === imapA ? "2026-11-30T23:59:00Z" : "2026-12-01T00:01:00Z",
+          textPlain: "Please send us more information about pricing.", references: [], inReplyTo: null, date: new Date().toISOString(), host: endpoint.host,
         }] };
       },
     };
@@ -188,6 +250,10 @@ async function main() {
     await runNativeMailboxSync(rpc, mailboxServices);
     assert.ok((await row("select coverage_gap_at from native_mailbox_sync where credential_id=$1", [imapA])).coverage_gap_at);
     assert.equal((await row("select count(*)::int as count from scoped_inbound_events where channel='email'")).count, 2);
+    const oldImap = await row("select * from scoped_inbound_events where receiving_account_id=$1", [imapA]);
+    assert.equal(oldImap.historical, true);
+    assert.ok(oldImap.conversation_id);
+    assert.equal((await row("select status from scoped_inbound_events where receiving_account_id=$1", [imapB])).status, "received");
     await db.query("update gmail_credentials set status='failed' where id=$1", [imapA]);
     assert.equal((await runNativeMailboxSync(rpc, mailboxServices)).mailboxes, 1);
 
