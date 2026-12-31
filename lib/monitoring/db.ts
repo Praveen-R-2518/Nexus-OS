@@ -1,3 +1,4 @@
+import type { AlertCondition } from "./evaluate";
 import type {
   AlertRecord,
   HeartbeatRow,
@@ -30,13 +31,13 @@ export type RecordedRun = {
 };
 
 export interface MonitoringDb {
-  ping(): Promise<boolean>;
   recordRun(run: RecordedRun): Promise<void>;
   listHeartbeats(): Promise<HeartbeatRow[]>;
   queueSnapshots(teamId?: string | null): Promise<QueueSnapshot[]>;
   reviewItems(teamId?: string | null, limit?: number): Promise<ReviewItem[]>;
   listAlerts(): Promise<AlertRecord[]>;
-  upsertAlert(alert: AlertRecord): Promise<void>;
+  claimAlerts(conditions: AlertCondition[], external: boolean, token: string | null, now: string): Promise<AlertRecord[]>;
+  finishAlerts(token: string, delivered: string[], now: string): Promise<void>;
   getState(): Promise<MonitoringState>;
   updateState(patch: Partial<MonitoringState>): Promise<void>;
   cleanup(): Promise<{ runs_deleted: number; alerts_deleted: number }>;

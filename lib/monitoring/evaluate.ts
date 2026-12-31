@@ -1,4 +1,4 @@
-import { WORKFLOW_CATALOG, workflowEnabled } from "./catalog";
+import { REPEATED_FAILURE_THRESHOLD, WORKFLOW_CATALOG, workflowEnabled } from "./catalog";
 import { dueWork, missedHeartbeat } from "./sql";
 import type {
   AlertType,
@@ -37,6 +37,7 @@ export function evaluateWorkflowHealth(
   queue: QueueSnapshot | undefined,
   now: Date,
   enabled = workflowEnabled(key),
+  tenantView = false,
 ): WorkflowHealth {
   const catalog = WORKFLOW_CATALOG[key];
   const snapshot = queue ?? EMPTY_QUEUE(key);
@@ -44,11 +45,17 @@ export function evaluateWorkflowHealth(
 
   if (!enabled) state = "disabled";
   else if (snapshot.needs_review > 0) state = "review";
-  else if ((heartbeat?.consecutive_failures ?? 0) >= 3 || heartbeat?.last_outcome === "failed") state = "failed";
+  else if ((heartbeat?.consecutive_failures ?? 0) >= REPEATED_FAILURE_THRESHOLD || heartbeat?.last_outcome === "failed") state = "failed";
   else if (heartbeat?.last_outcome === "partial" || snapshot.failed > 0) state = "partial";
-  else if (snapshot.expired_leases > 0 || missedHeartbeat(key, heartbeat?.last_attempt_at ?? null, snapshot, now)) {
+  else if (snapshot.expired_leases > 0 || (!tenantView && missedHeartbeat(key, heartbeat?.last_attempt_at ?? null, snapshot, now))) {
     state = snapshot.expired_leases > 0 ? "stalled" : (heartbeat?.last_attempt_at ? "stalled" : "missing_schedule");
-  } else if (!dueWork(snapshot) && (heartbeat?.last_outcome === "empty" || heartbeat?.last_outcome === "paused" || !heartbeat?.last_attempt_at)) {
+  } else if ((snapshot.backlog_age_seconds ?? 0) > catalog.backlogAfterSeconds) {
+    state = "stalled";
+  } else if (dueWork(snapshot)) {
+    state = "pending";
+  } else if (tenantView && snapshot.last_completed_at) {
+    state = "healthy";
+  } else if (!dueWork(snapshot) && (heartbeat?.last_outcome === "empty" || heartbeat?.last_outcome === "progress" || heartbeat?.last_outcome === "paused" || !heartbeat?.last_attempt_at)) {
     state = "idle";
   } else if (heartbeat?.last_success_at || heartbeat?.last_outcome === "success" || heartbeat?.last_outcome === "empty") {
     state = "healthy";
@@ -60,7 +67,7 @@ export function evaluateWorkflowHealth(
     enabled,
     state,
     last_attempt_at: heartbeat?.last_attempt_at ?? null,
-    last_success_at: heartbeat?.last_success_at ?? null,
+    last_success_at: tenantView ? snapshot.last_completed_at ?? null : heartbeat?.last_success_at ?? null,
     last_outcome: heartbeat?.last_outcome ?? null,
     consecutive_failures: heartbeat?.consecutive_failures ?? 0,
     queue: snapshot,
@@ -71,17 +78,18 @@ export function collectAlertConditions(
   health: WorkflowHealth[],
   now: Date,
   externalHeartbeatOk: boolean | null,
+  tenantView = false,
 ): AlertCondition[] {
   const conditions: AlertCondition[] = [];
   for (const workflow of health) {
     if (!workflow.enabled) continue;
     const catalog = WORKFLOW_CATALOG[workflow.workflow_key];
-    if (missedHeartbeat(workflow.workflow_key, workflow.last_attempt_at, workflow.queue, now)) {
+    if (!tenantView && missedHeartbeat(workflow.workflow_key, workflow.last_attempt_at, workflow.queue, now)) {
       conditions.push(condition(workflow, "missed_heartbeat", "critical",
         `${workflow.label} missed its expected run`,
         { last_attempt_at: workflow.last_attempt_at, pending: workflow.queue.pending }));
     }
-    if (workflow.consecutive_failures >= 3) {
+    if (workflow.consecutive_failures >= REPEATED_FAILURE_THRESHOLD) {
       conditions.push(condition(workflow, "repeated_failures", "critical",
         `${workflow.label} failed ${workflow.consecutive_failures} times in a row`,
         { consecutive_failures: workflow.consecutive_failures, last_outcome: workflow.last_outcome }));
@@ -143,9 +151,11 @@ export function evaluateAll(
   heartbeats: HeartbeatRow[],
   queues: QueueSnapshot[],
   now: Date,
+  tenantView = false,
 ): WorkflowHealth[] {
   const heartbeatMap = new Map(heartbeats.map((row) => [row.workflow_key, row]));
   const queueMap = new Map(queues.map((row) => [row.workflow_key, row]));
-  return NATIVE_WORKFLOW_KEYS.map((key) =>
-    evaluateWorkflowHealth(key, heartbeatMap.get(key), queueMap.get(key), now));
+  return NATIVE_WORKFLOW_KEYS.filter(key => !tenantView || key !== "native-monitoring").map(key =>
+    evaluateWorkflowHealth(key, tenantView ? undefined : heartbeatMap.get(key), queueMap.get(key), now,
+      workflowEnabled(key), tenantView));
 }

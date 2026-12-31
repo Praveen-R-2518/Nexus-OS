@@ -138,7 +138,7 @@ async function main() {
     { ...base, stage: "draft", policy },
   ];
   const outcome = await runNativeInbound(client as unknown as SupabaseClient, ["gmail"], { providers });
-  assert.deepEqual(outcome, { committed: 6, retried: 2, parked: 0, lost: 0 });
+  assert.deepEqual(outcome, { committed: 6, completed: 4, retried: 2, parked: 0, lost: 0 });
   assert.equal(classifyCalls, 3);
   assert.equal(embeddings.length, 1);
   assert.equal(draftCalls, 3);

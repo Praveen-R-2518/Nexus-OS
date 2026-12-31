@@ -36,7 +36,7 @@ Sol 6.2 is my choice for the scoped builds. One shot means a coherent change you
 | [17 · Port X publishing](17-port-x-publishing.md) | 14 |
 | [18 · Port LinkedIn publishing](18-port-linkedin-publishing.md) | 14 |
 | [19 · Verify creative workflows already run in the app](19-verify-creative-workflows-already-run-in-the-app.md) | 00 |
-| [20 · Make failed and missing runs visible](20-make-failed-and-missing-runs-visible.md) | 01; extend across subsequent workers. Implementation and fixture tests landed; hosted activation remains unverified. See [NATIVE-MONITORING-ROLLOUT.md](NATIVE-MONITORING-ROLLOUT.md). |
+| [20 · Make failed and missing runs visible](20-make-failed-and-missing-runs-visible.md) | 01. Local PostgreSQL tests cover tenant isolation, missed runs, concurrent notifications and recovery. Hosted activation remains unverified. See [NATIVE-MONITORING-ROLLOUT.md](NATIVE-MONITORING-ROLLOUT.md). |
 | [21 · Rehearse cutover and rollback](21-rehearse-cutover-and-rollback.md) | All applicable workflow plans and 20 |
 | [22 · Remove n8n from the project](22-remove-n8n-from-the-project.md) | 21 plus observed production handover and agreed rollback window |
 

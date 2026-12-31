@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils";
 const STATE_LABEL: Record<HealthState, string> = {
   healthy: "Healthy",
   idle: "Idle",
+  pending: "In queue",
   disabled: "Disabled",
   missing_schedule: "Missing schedule",
   stalled: "Stalled",
@@ -24,6 +25,7 @@ function stateTone(state: HealthState): string {
     case "healthy":
     case "idle":
       return "border-status-positive-border bg-status-positive-surface text-status-positive";
+    case "pending":
     case "disabled":
       return "border-border-strong bg-surface-muted text-muted";
     case "partial":
@@ -36,7 +38,7 @@ function stateTone(state: HealthState): string {
 }
 
 function formatWhen(iso: string | null): string {
-  if (!iso) return "Never";
+  if (!iso) return "—";
   const date = new Date(iso);
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
 }
@@ -96,7 +98,7 @@ export function WorkflowHealthPanel({
           </h2>
           <p className="mt-1 text-sm text-muted">
             Last successful completion, queue age, and jobs that need a person to review them.
-            An HTTP 200 from a worker is not treated as business success.
+            A dash means no completion time is available for this workspace.
           </p>
         </div>
         <p className="font-mono text-xs text-muted">Updated {formatWhen(data.generated_at)}</p>
@@ -121,7 +123,7 @@ export function WorkflowHealthPanel({
                 <th scope="col" className="px-4 py-3 text-left font-mono text-[10px] font-bold uppercase tracking-widest text-muted">Last success</th>
                 <th scope="col" className="px-4 py-3 text-left font-mono text-[10px] font-bold uppercase tracking-widest text-muted">Queue</th>
                 <th scope="col" className="px-4 py-3 text-left font-mono text-[10px] font-bold uppercase tracking-widest text-muted">Backlog age</th>
-                <th scope="col" className="px-4 py-3 text-left font-mono text-[10px] font-bold uppercase tracking-widest text-muted">Retries / review</th>
+                <th scope="col" className="px-4 py-3 text-left font-mono text-[10px] font-bold uppercase tracking-widest text-muted">Failures / review</th>
               </tr>
             </thead>
             <tbody>
@@ -140,7 +142,7 @@ export function WorkflowHealthPanel({
                   </td>
                   <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-muted">{formatAge(workflow.queue.backlog_age_seconds)}</td>
                   <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-muted">
-                    {workflow.consecutive_failures} fails · {workflow.queue.exhausted} exhausted · {workflow.queue.needs_review} review
+                    {workflow.queue.failed} failed · {workflow.queue.exhausted} exhausted · {workflow.queue.needs_review} review
                   </td>
                 </tr>
               ))}

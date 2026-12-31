@@ -11,8 +11,9 @@ From repo root on a clean checkout:
 ```bash
 npm ci
 CHANNEL_SENDER_TRANSPORT=sandbox npm run test:gate
-CHANNEL_SENDER_TRANSPORT=sandbox npm run test:send-e2e
 ```
+
+Run `npm run test:send-e2e` against the marked disposable local Supabase stack in the [Task 21 rehearsal guide](sol-migration/TASK-21-REHEARSAL.md). The send test requires explicit fixture settings and rejects hosted targets.
 
 All steps must pass before applying secrets or activating live sends.
 

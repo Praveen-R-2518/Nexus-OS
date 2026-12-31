@@ -15,20 +15,36 @@ let currentTeamId: string | null = TEAM_A;
 let currentEmail = "founder@example.test";
 let tenantOk = true;
 
-const snapshots: Record<string, unknown> = {
-  [TEAM_A]: {
-    generated_at: new Date().toISOString(),
-    workflows: [],
-    review_items: [{ workflow_key: "native-outbound", job_id: "job-a", status: "needs_review", reason: "unknown_delivery", age_seconds: 12 }],
-    firing_alerts: [],
-    ai_usage: { calls: 1, input_tokens: 10, output_tokens: 4 },
+// Exercise the real snapshot builders and Supabase adapter at the HTTP boundary.
+const review = [TEAM_A, TEAM_B].map((team, i) => ({
+  workflow_key: "native-outbound", job_id: i ? "job-b" : "job-a",
+  status: "needs_review", reason: "unknown_delivery", age_seconds: 12, team,
+}));
+const service = {
+  rpc(name: string, args: { p_team_id: string | null }) {
+    const scoped = review.filter(item => !args.p_team_id || item.team === args.p_team_id);
+    if (name === "native_monitoring_review_items") return { data: scoped };
+    if (name === "native_monitoring_queue_snapshots") return { data: [] };
+    if (name === "native_monitoring_ai_usage") return { data: { calls: scoped.length, input_tokens: 0, output_tokens: 0 } };
+    throw new Error("Unexpected RPC");
   },
-  [TEAM_B]: {
-    generated_at: new Date().toISOString(),
-    workflows: [],
-    review_items: [{ workflow_key: "native-outbound", job_id: "job-b", status: "needs_review", reason: "unknown_delivery", age_seconds: 9 }],
-    firing_alerts: [],
-    ai_usage: { calls: 0, input_tokens: 0, output_tokens: 0 },
+  from(table: string) {
+    return {
+      select() {
+        if (table === "native_workflow_alerts") return { data: [{
+          fingerprint: "private-platform-alert", summary: "Operator only", status: "firing", team_id: null,
+        }] };
+        if (table === "native_workflow_heartbeats") return { data: [{
+          workflow_key: "followups", last_outcome: "failed", consecutive_failures: 42,
+        }] };
+        const query = {
+          data: table === "outbound_jobs" ? review.map(({team}) => ({team_id: team})) : [],
+          eq: () => query,
+          maybeSingle: () => ({ data: {} }),
+        };
+        return query;
+      },
+    };
   },
 };
 
@@ -55,25 +71,7 @@ loader._load = function (...args: unknown[]) {
     };
   }
   if (args[0] === "@/lib/supabase") {
-    return { createServerClient: () => ({}) };
-  }
-  if (args[0] === "@/lib/monitoring/supabase-db") {
-    return { createSupabaseMonitoringDb: () => ({}) };
-  }
-  if (args[0] === "@/lib/monitoring/snapshot") {
-    return {
-      buildTenantSnapshot: async (_db: unknown, teamId: string) => snapshots[teamId],
-      buildOperatorSnapshot: async () => ({
-        ...snapshots[TEAM_A] as object,
-        tenants_with_review: 2,
-        external_heartbeat_ok: true,
-        last_evaluated_at: new Date().toISOString(),
-        review_items: [
-          ...(snapshots[TEAM_A] as { review_items: unknown[] }).review_items,
-          ...(snapshots[TEAM_B] as { review_items: unknown[] }).review_items,
-        ],
-      }),
-    };
+    return { createServerClient: () => service };
   }
   return load.apply(this, args);
 };
@@ -93,6 +91,10 @@ async function main() {
   assert(teamA.status === 200, "tenant health succeeds");
   assert(bodyA.review_items[0]?.job_id === "job-a", "client-supplied team_id is ignored");
 
+  assert(!JSON.stringify(bodyA).includes("Operator only"), "platform alerts stay private");
+  assert(!JSON.stringify(bodyA).includes('"consecutive_failures":42'), "platform failures stay private");
+  assert(!JSON.stringify(bodyA).includes(TEAM_B), "no cross-team data");
+
   currentTeamId = TEAM_B;
   const teamB = await tenantHealth(new Request("https://app.test/api/workflow-health"));
   const bodyB = await teamB.json() as { review_items: Array<{ job_id: string }> };
@@ -105,6 +107,8 @@ async function main() {
   const operator = await operatorHealth(new Request("https://app.test/api/internal/monitoring/health"));
   const operatorBody = await operator.json() as { tenants_with_review: number; review_items: unknown[] };
   assert(operator.status === 200, "operator health succeeds");
+  assert(JSON.stringify(operatorBody).includes("Operator only"), "operator receives platform alerts");
+  assert(JSON.stringify(operatorBody).includes('"consecutive_failures":42'), "operator receives platform failures");
   assert(operatorBody.tenants_with_review === 2, "operator sees cross-tenant review count");
   assert(operatorBody.review_items.length === 2, "operator sees both tenants");
 

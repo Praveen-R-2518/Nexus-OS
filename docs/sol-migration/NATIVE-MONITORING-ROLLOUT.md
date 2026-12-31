@@ -1,6 +1,6 @@
 # Native workflow monitoring rollout
 
-Task 20 adds production-shaped monitoring for the native workers that replace n8n. Installing the migration does **not** activate Cron, send alerts, or ping an external heartbeat. Production activation stays unverified until a named operator completes the staging checks below.
+Task 20 monitors the native workers that replace n8n. Installing the migrations leaves Cron, alerts and external heartbeats inactive. Production activation stays unverified until a named operator completes the staging checks below.
 
 See [the shared migration rules](README.md). Tasks 21 and 22 remain independent: this runbook does not cut over production, disable n8n, or revoke credentials.
 
@@ -15,22 +15,22 @@ Native workers already persist jobs, leases and outcomes in Postgres. Monitoring
 | `native_workflow_alerts` | Deduplicated firing/resolved alerts |
 | `native_monitoring_state` | Evaluator, alert-rate and external-heartbeat bookkeeping |
 
-Each scheduler route records an interpreted outcome after the worker returns. Recording is best-effort: a monitoring write failure cannot retry, drop or rewrite the business result. HTTP 200 is never treated as proof of success. Partial inbound retries, unknown outbound delivery and unknown social publication are stored as `partial`.
+Each scheduler route records an interpreted outcome after the worker returns. Recording is best-effort: a monitoring write failure cannot retry, drop or rewrite the business result. HTTP 200 is never treated as proof of success. Only successful completions advance `last_success_at`. An empty tick updates `last_empty_at`. Queued publications, intermediate inbound stages, unfinished import pages and waiting Instagram containers record `progress`. Parked inbound work counts as failed, or partial if the batch also made progress. A mixed daily report batch records partial even when the route returns 502.
 
-Empty-queue Cron ticks skip the worker HTTP call. Missed-heartbeat detection therefore looks at **due work**, not at skipped idle ticks. A worker with nothing to do is `idle`. A disabled flag or missing scheduler token is `disabled`. Due work with no recent attempt is `missing_schedule` or `stalled`.
+Empty-queue Cron ticks skip the worker HTTP call. Missed-heartbeat detection therefore looks at **due work**, not at skipped idle ticks. A worker with nothing to do is `idle`. A disabled flag or missing scheduler token is `disabled`. Due work has a full grace period, even when the previous attempt was days ago. After that period the operator view distinguishes a missing first attempt from a stalled worker. Lease expiry is checked separately. Eligibility includes unclaimed Gmail imports, connected mailboxes before first sync, approved posts due for scheduling, held outbound intents and the three eligible Colombo report dates, even before a run row exists.
 
-The monitoring Cron job always dispatches, because it cannot rely on other workers to prove the database and scheduler are alive. After a successful evaluation it may ping an external heartbeat URL. If the database or scheduler stops, those pings stop and the external checker can alert without depending on NexusOS to report its own outage.
+The monitoring Cron job always dispatches, because it cannot rely on other workers to prove the database and scheduler are alive. Only the app pings the external checker, after worker alert reconciliation and cleanup. A failed delivery skips the ping. Each evaluator tick records one outcome when the database is writable. Heartbeat failures and rejected notifications produce a partial result. A successful ping confirms the main evaluation, not the subsequent recording of the ping result. If the database or scheduler stops, those pings stop and the external checker can alert without depending on NexusOS to report its own outage.
 
 Covered workflows: follow-ups, People matching, daily reports, Gmail sync, Gmail historical import, generic IMAP sync, Meta/native inbound processing, classification/lead routing/reply drafting through the inbound worker, outbound delivery, social publication on Facebook/Instagram/X/LinkedIn, and creative generation.
 
 ## Database migrations
 
-Apply [`supabase/migrations/20261231180000_native_workflow_monitoring.sql`](../../supabase/migrations/20261231180000_native_workflow_monitoring.sql) before deploying the app. The file:
+Apply the [initial monitoring migration](../../supabase/migrations/20261231180000_native_workflow_monitoring.sql) and then the [monitoring fixes](../../supabase/migrations/20261231190000_harden_workflow_monitoring.sql) before deploying the app. If monitoring already runs, pause its Cron job and let old requests finish before upgrading. Keep it paused until every instance uses the new alert claims. The migrations
 
-- creates the monitoring tables with RLS enabled and no `anon`/`authenticated` grants
-- adds service-role snapshot and review functions that return counts and job IDs only
-- extends `private.workflow_scheduler_config` / `private.dispatch_workflow_scheduler` with `native-monitoring`
-- does not create or activate a Cron job
+- create the monitoring tables with RLS enabled and no `anon`/`authenticated` grants
+- add service-role functions for scoped health, alert reservations and usage totals
+- extend `private.workflow_scheduler_config` / `private.dispatch_workflow_scheduler` with `native-monitoring`
+- leave Cron activation to the operator
 
 Do not edit earlier migrations. Hosted apply uses the documented Supabase MCP flow for project `xuvodbcdmfhlbldbvwvt`.
 
@@ -44,7 +44,6 @@ Do not edit earlier migrations. Hosted apply uses the documented Supabase MCP fl
 | `NATIVE_MONITORING_OPERATOR_EMAILS` | App host | Comma-separated operator emails allowed to read `/api/internal/monitoring/health` |
 | `NATIVE_MONITORING_ALERT_WEBHOOK_URL` | App host | Optional HTTPS webhook for alerts and recoveries |
 | `NATIVE_MONITORING_HEARTBEAT_URL` | App host | Optional Healthchecks-style HTTPS URL pinged after evaluation |
-| `nexus_native_monitoring_heartbeat_url` | Vault | Optional copy used by the database dispatcher if the app ping is not enough |
 
 Leave webhook and heartbeat URLs unset in development. Tests use a local HTTP sink and `NATIVE_MONITORING_ALLOW_HTTP_SINK=true`.
 
@@ -61,7 +60,7 @@ Thresholds come from the existing Cron cadences. Production baselines are not ye
 | Monitoring evaluator | 10 min | 25 min | 25 min |
 | Creative generation | request-driven | not schedule-based | 30 min for unfinished request leases |
 
-Repeated failures fire after three consecutive `failed` or `partial` outcomes. Alert cooldown is 30 minutes. At most 20 notifications are sent per hour.
+Repeated failures fire after three consecutive `failed` or `partial` outcomes. Alert cooldown is 30 minutes. The database reserves at most 20 notification attempts in each one-hour window, including failed attempts and recoveries.
 
 ## Alert configuration
 
@@ -76,7 +75,7 @@ The evaluator raises:
 - external heartbeat failure
 - recovery after a previously notified incident clears
 
-Fingerprints are `alert_type:workflow:platform`. A firing alert is updated in place. A second notification waits for the cooldown. Recovery is sent only if the original alert was delivered.
+Fingerprints are `alert_type:workflow:platform`. A firing alert is updated in place. A second notification waits for the cooldown. Recovery is sent only if the original alert was delivered. A short transaction reserves notifications and quota together. The app sends outside that transaction in groups of five. A rejected or rate-limited recovery stays pending for a later evaluation. A crashed sender releases its claim after 90 seconds. If the receiver accepted a webhook but its acknowledgment was lost, a later attempt may repeat it. Use an idempotent receiver where possible.
 
 No automatic retry is issued for uncertain sends or publications.
 
@@ -88,7 +87,7 @@ A stopped database cannot ping. That is the point of the external checker.
 
 ## Operator responsibilities
 
-Tenant users see `/logs` health for their own `team_id`. Cross-tenant review counts and operator snapshots require an authenticated operator email.
+Tenant users see queue conditions, review items and usage for their own team. Their alerts are computed from scoped rows. A dash indicates no team-specific completion timestamp is available. Organization-only social and creative data appear in the tenant view only when the organization maps to one team. Operators use `/api/internal/monitoring/health` to inspect platform heartbeats, missing schedules, shared organization activity and alert history for open incidents.
 
 Operators review:
 
@@ -128,7 +127,7 @@ These are estimates, not measured production usage.
 |---|---|
 | Monitoring Cron | 144 app invocations/day |
 | Heartbeat writes | one upsert per actual worker HTTP run; idle skipped Cron ticks write nothing |
-| Snapshot queries | about 3 service-role RPCs/reads per evaluator tick, plus one tenant snapshot when `/logs` is opened |
+| Snapshot queries | 6 database requests per idle evaluation, plus 1 when the external check is configured and 1 per notification batch acknowledgment. Each tenant health request uses 3 scoped RPCs. These counts exclude authentication and request throttling. |
 | Storage | heartbeats ≈ 12 rows; runs ≈ worker ticks × 14 days; alerts stay small because of fingerprints |
 | External ping | 144 free HTTPS GETs/day if configured |
 
@@ -136,11 +135,11 @@ No extra database, Redis, Edge Function, always-on worker or AI call is required
 
 ## Staging verification
 
-1. Apply the migration on a staging database. Confirm authenticated clients cannot read the new tables.
+1. Apply both migrations on a staging database. Confirm authenticated clients cannot read the new tables.
 2. Deploy the app with a unique monitoring scheduler token. Leave Cron inactive.
 3. Run `MONITORING_TEST_DATABASE_URL=postgresql://127.0.0.1:55441/postgres npm run test:native-monitoring`.
 4. Point a staging Vault URL/token at the monitoring route and run [`scripts/sql/activate_native_monitoring_cron.sql`](../../scripts/sql/activate_native_monitoring_cron.sql) only in staging.
-5. Confirm `/logs` shows idle or disabled states, a synthetic missed heartbeat produces one test-sink alert, and clearing the fixture produces a recovery.
+5. Confirm the tenant view stays scoped and shows idle or disabled states. Check that a missed heartbeat appears in operator health, produces one test-sink alert and recovers after the fixture clears.
 6. Configure a free external heartbeat and confirm pings arrive. Stop the staging scheduler and confirm the external checker notices the silence.
 
 ## Activation and rollback
@@ -155,7 +154,7 @@ from cron.job
 where jobname = 'nexus-native-monitoring';
 ```
 
-Leave the tables and routes in place. Workers continue if monitoring is paused. To roll back the app, deploy the previous revision; unused monitoring tables can remain until a later cleanup migration.
+Leave the additive schema in place. Workers continue with monitoring paused. If rolling back the app, keep the old monitoring job paused and restrict access to any previous tenant health handler that returned platform alerts.
 
 ## Current status
 

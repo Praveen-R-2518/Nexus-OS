@@ -11,40 +11,11 @@ function iso(value: unknown): string | null {
 
 export function createPgMonitoringDb(sql: SqlClient): MonitoringDb {
   return {
-    async ping() {
-      const { rows } = await sql.query("select 1 as ok");
-      return rows[0]?.ok === 1 || rows[0]?.ok === "1";
-    },
     async recordRun(run: RecordedRun) {
       await sql.query(
-        `insert into public.native_workflow_runs
-          (workflow_key, outcome, useful, http_status, duration_ms, error_code, counts)
-         values ($1,$2,$3,$4,$5,$6,$7::jsonb)`,
-        [run.workflow_key, run.outcome, run.useful, run.http_status, run.duration_ms, run.error_code, JSON.stringify(run.counts)],
-      );
-      const success = run.outcome === "success" || run.outcome === "empty";
-      await sql.query(
-        `insert into public.native_workflow_heartbeats as h
-          (workflow_key, enabled, cadence_seconds, last_attempt_at, last_success_at, last_empty_at,
-           last_outcome, last_http_status, consecutive_failures, last_error_code, last_counts, updated_at)
-         values ($1,$2,$3, now(), case when $4 then now() else null end, case when $5 = 'empty' then now() else null end,
-           $5, $6, case when $5 in ('failed','partial') then 1 else 0 end, $7, $8::jsonb, now())
-         on conflict (workflow_key) do update set
-           enabled = excluded.enabled,
-           cadence_seconds = excluded.cadence_seconds,
-           last_attempt_at = now(),
-           last_success_at = case when $4 then now() else h.last_success_at end,
-           last_empty_at = case when $5 = 'empty' then now() else h.last_empty_at end,
-           last_outcome = excluded.last_outcome,
-           last_http_status = excluded.last_http_status,
-           consecutive_failures = case when $5 in ('failed','partial') then h.consecutive_failures + 1 else 0 end,
-           last_error_code = excluded.last_error_code,
-           last_counts = excluded.last_counts,
-           updated_at = now()`,
-        [
-          run.workflow_key, run.enabled, run.cadence_seconds, success, run.outcome,
-          run.http_status, run.error_code, JSON.stringify(run.counts),
-        ],
+        "select public.record_native_workflow_run($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)",
+        [run.workflow_key, run.outcome, run.useful, run.http_status, run.duration_ms, run.error_code,
+          JSON.stringify(run.counts), run.enabled, run.cadence_seconds],
       );
     },
     async listHeartbeats() {
@@ -74,28 +45,15 @@ export function createPgMonitoringDb(sql: SqlClient): MonitoringDb {
       const { rows } = await sql.query("select * from public.native_workflow_alerts");
       return rows.map(rowToAlert);
     },
-    async upsertAlert(alert: AlertRecord) {
-      await sql.query(
-        `insert into public.native_workflow_alerts
-          (fingerprint, workflow_key, team_id, alert_type, status, severity, summary, details,
-           first_fired_at, last_fired_at, last_notified_at, notify_count, resolved_at, cooldown_until)
-         values ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14)
-         on conflict (fingerprint) do update set
-           status = excluded.status,
-           severity = excluded.severity,
-           summary = excluded.summary,
-           details = excluded.details,
-           last_fired_at = excluded.last_fired_at,
-           last_notified_at = excluded.last_notified_at,
-           notify_count = excluded.notify_count,
-           resolved_at = excluded.resolved_at,
-           cooldown_until = excluded.cooldown_until`,
-        [
-          alert.fingerprint, alert.workflow_key, alert.team_id, alert.alert_type, alert.status,
-          alert.severity, alert.summary, JSON.stringify(alert.details), alert.first_fired_at,
-          alert.last_fired_at, alert.last_notified_at, alert.notify_count, alert.resolved_at, alert.cooldown_until,
-        ],
+    async claimAlerts(conditions, external, token, now) {
+      const { rows } = await sql.query(
+        "select public.claim_monitoring_alerts($1::jsonb,$2,$3,$4) as batch",
+        [JSON.stringify(conditions), external, token, now],
       );
+      return rows[0].batch as AlertRecord[];
+    },
+    async finishAlerts(token, delivered, now) {
+      await sql.query("select public.finish_monitoring_alerts($1,$2::text[],$3)", [token, delivered, now]);
     },
     async getState() {
       const { rows } = await sql.query("select * from public.native_monitoring_state where id = true");
@@ -110,18 +68,13 @@ export function createPgMonitoringDb(sql: SqlClient): MonitoringDb {
       } satisfies MonitoringState;
     },
     async updateState(patch) {
-      const current = await this.getState();
-      const next = { ...current, ...patch };
       await sql.query(
-        `update public.native_monitoring_state set
-           last_evaluated_at = $1, last_external_heartbeat_at = $2, last_external_heartbeat_ok = $3,
-           last_alert_dispatch_at = $4, notifications_hour_window_start = $5, notifications_hour_count = $6,
-           updated_at = now()
-         where id = true`,
-        [
-          next.last_evaluated_at, next.last_external_heartbeat_at, next.last_external_heartbeat_ok,
-          next.last_alert_dispatch_at, next.notifications_hour_window_start, next.notifications_hour_count,
-        ],
+        `update public.native_monitoring_state set last_evaluated_at = $1,
+           last_external_heartbeat_at = case when $2 then $3 else last_external_heartbeat_at end,
+           last_external_heartbeat_ok = case when $2 then $4 else last_external_heartbeat_ok end,
+           updated_at = now() where id`,
+        [patch.last_evaluated_at, "last_external_heartbeat_ok" in patch,
+          patch.last_external_heartbeat_at, patch.last_external_heartbeat_ok],
       );
     },
     async cleanup() {
@@ -130,20 +83,8 @@ export function createPgMonitoringDb(sql: SqlClient): MonitoringDb {
       return { runs_deleted: Number(result.runs_deleted ?? 0), alerts_deleted: Number(result.alerts_deleted ?? 0) };
     },
     async aiUsage(teamId) {
-      const { rows } = await sql.query(
-        `select count(*)::int as calls,
-                coalesce(sum(input_tokens),0)::int as input_tokens,
-                coalesce(sum(output_tokens),0)::int as output_tokens
-         from public.ai_usage
-         where created_at > now() - interval '24 hours'
-           ${teamId ? "and team_id = $1" : ""}`,
-        teamId ? [teamId] : [],
-      );
-      return {
-        calls: Number(rows[0]?.calls ?? 0),
-        input_tokens: Number(rows[0]?.input_tokens ?? 0),
-        output_tokens: Number(rows[0]?.output_tokens ?? 0),
-      };
+      const { rows } = await sql.query("select public.native_monitoring_ai_usage($1) as usage", [teamId ?? null]);
+      return rows[0].usage as { calls: number; input_tokens: number; output_tokens: number };
     },
     async tenantsWithReview() {
       const { rows } = await sql.query(`

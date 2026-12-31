@@ -12,10 +12,6 @@ function iso(value: unknown): string | null {
 
 export function createSupabaseMonitoringDb(supabase: SupabaseClient): MonitoringDb {
   return {
-    async ping() {
-      const { data, error } = await supabase.rpc("native_monitoring_ping");
-      return !error && data === true;
-    },
     async recordRun(run: RecordedRun) {
       const { error } = await supabase.rpc("record_native_workflow_run", {
         p_workflow_key: run.workflow_key,
@@ -83,8 +79,17 @@ export function createSupabaseMonitoringDb(supabase: SupabaseClient): Monitoring
         cooldown_until: iso(row.cooldown_until),
       })) as AlertRecord[];
     },
-    async upsertAlert(alert) {
-      const { error } = await supabase.from("native_workflow_alerts").upsert(alert, { onConflict: "fingerprint" });
+    async claimAlerts(conditions, external, token, now) {
+      const { data, error } = await supabase.rpc("claim_monitoring_alerts", {
+        p_conditions: conditions, p_external: external, p_token: token, p_now: now,
+      });
+      if (error) throw error;
+      return data as AlertRecord[];
+    },
+    async finishAlerts(token, delivered, now) {
+      const { error } = await supabase.rpc("finish_monitoring_alerts", {
+        p_token: token, p_delivered: delivered, p_now: now,
+      });
       if (error) throw error;
     },
     async getState() {
@@ -100,11 +105,8 @@ export function createSupabaseMonitoringDb(supabase: SupabaseClient): Monitoring
       } satisfies MonitoringState;
     },
     async updateState(patch) {
-      const current = await this.getState();
       const { error } = await supabase.from("native_monitoring_state").update({
-        ...current,
-        ...patch,
-        updated_at: new Date().toISOString(),
+        ...patch, updated_at: new Date().toISOString(),
       }).eq("id", true);
       if (error) throw error;
     },
@@ -118,18 +120,9 @@ export function createSupabaseMonitoringDb(supabase: SupabaseClient): Monitoring
       };
     },
     async aiUsage(teamId) {
-      let query = supabase
-        .from("ai_usage")
-        .select("input_tokens, output_tokens")
-        .gte("created_at", new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
-      if (teamId) query = query.eq("team_id", teamId);
-      const { data, error } = await query;
+      const { data, error } = await supabase.rpc("native_monitoring_ai_usage", { p_team_id: teamId ?? null });
       if (error) throw error;
-      return {
-        calls: data?.length ?? 0,
-        input_tokens: (data ?? []).reduce((sum, row) => sum + Number(row.input_tokens ?? 0), 0),
-        output_tokens: (data ?? []).reduce((sum, row) => sum + Number(row.output_tokens ?? 0), 0),
-      };
+      return data;
     },
     async tenantsWithReview() {
       const [outbound, inbound, people] = await Promise.all([

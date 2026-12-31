@@ -1,28 +1,28 @@
 import type { MonitoringDb } from "./db";
-import { evaluateAll } from "./evaluate";
+import { collectAlertConditions, evaluateAll } from "./evaluate";
 import type { OperatorHealthSnapshot, TenantHealthSnapshot } from "./types";
 
 export async function buildTenantSnapshot(db: MonitoringDb, teamId: string): Promise<TenantHealthSnapshot> {
-  const heartbeats = await db.listHeartbeats();
-  const queues = await db.queueSnapshots(teamId);
-  const review = await db.reviewItems(teamId, 25);
-  const alerts = await db.listAlerts();
-  const ai = await db.aiUsage(teamId);
-  const workflows = evaluateAll(heartbeats, queues, new Date());
+  if (!teamId?.trim()) throw new Error("Team required");
+  // Scheduler runs can span multiple teams. Derive the tenant view solely from
+  // scoped business rows, never from platform heartbeats or alert summaries.
+  const [queues, review, ai] = await Promise.all([
+    db.queueSnapshots(teamId), db.reviewItems(teamId, 25), db.aiUsage(teamId),
+  ]);
+  const now = new Date();
+  const workflows = evaluateAll([], queues, now, true);
   return {
-    generated_at: new Date().toISOString(),
+    generated_at: now.toISOString(),
     workflows,
     review_items: review,
-    firing_alerts: alerts
-      .filter((alert) => alert.status === "firing" && (alert.team_id == null || alert.team_id === teamId))
-      .map((alert) => ({
-        fingerprint: alert.fingerprint,
-        workflow_key: alert.workflow_key,
-        alert_type: alert.alert_type,
-        severity: alert.severity,
-        summary: alert.summary,
-        last_fired_at: alert.last_fired_at,
-      })),
+    firing_alerts: collectAlertConditions(workflows, now, null, true).map(alert => ({
+      fingerprint: `${alert.alert_type}:${alert.workflow_key}:team`,
+      workflow_key: alert.workflow_key,
+      alert_type: alert.alert_type,
+      severity: alert.severity,
+      summary: alert.summary,
+      last_fired_at: now.toISOString(),
+    })),
     ai_usage: ai,
   };
 }

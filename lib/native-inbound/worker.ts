@@ -45,9 +45,11 @@ async function processClaim(
   const args = { p_id: claim.id, p_token: claim.token };
   if (claim.stage === "intake") {
     if (!claim.payload) throw new Error("payload_missing");
-    return supabase.rpc("finish_native_intake", {
-      ...args, p_message: normalizeInbound(claim.channel, claim.payload, claim.received_at),
+    const message = normalizeInbound(claim.channel, claim.payload, claim.received_at);
+    const saved = await supabase.rpc("finish_native_intake", {
+      ...args, p_message: message,
     }).abortSignal(signal);
+    return { data: saved.data, error: saved.error, terminal: message === null };
   }
   if (!claim.conversation) throw new Error("conversation_missing");
 
@@ -85,7 +87,9 @@ async function processClaim(
         metadata: { source: claim.channel, channel }, signal,
       });
     }
-    return { data: Boolean(saved.data), error: saved.error };
+    // finish_native_classification leaves a draft stage unless this is a terminal decision.
+    const terminal = decision.action === "schedule_followup" || "manual_only" in decision;
+    return { data: Boolean(saved.data), error: saved.error, terminal };
   }
 
   if (!claim.profile_exists) throw new Error("profile_missing");
@@ -106,10 +110,11 @@ async function processClaim(
       highValueThreshold: policy.high_value_threshold,
       highRiskScore: policy.high_risk_score,
     }).reason;
-  return supabase.rpc("finish_native_draft", {
+  const saved = await supabase.rpc("finish_native_draft", {
     ...args, p_result: { text, model, decision: reason, approval_required: draft.approval_required },
     p_policy: policy,
   }).abortSignal(signal);
+  return { data: saved.data, error: saved.error, terminal: true };
 }
 
 export async function runNativeInbound(
@@ -117,7 +122,7 @@ export async function runNativeInbound(
   channels: ScopedInboundChannel[],
   options: { eventId?: string; providers?: typeof ai } = {},
 ) {
-  const result = { committed: 0, retried: 0, parked: 0, lost: 0 };
+  const result = { committed: 0, completed: 0, retried: 0, parked: 0, lost: 0 };
   const deadline = Date.now() + (options.eventId ? 1_500 : 45_000);
   const limit = options.eventId ? 1 : 12;
   for (let index = 0; index < limit && Date.now() < deadline; index += 1) {
@@ -134,8 +139,10 @@ export async function runNativeInbound(
       const signal = AbortSignal.timeout(Math.max(1, Math.min(20_000, deadline - Date.now())));
       const finalized = await processClaim(supabase, claim, signal, options.providers ?? ai);
       if (finalized.error) throw new Error("native_stage_write_failed");
-      if (finalized.data === true) result.committed += 1;
-      else result.lost += 1;
+      if (finalized.data === true) {
+        result.committed += 1;
+        if (finalized.terminal) result.completed += 1;
+      } else result.lost += 1;
     } catch (error) {
       const failure = error instanceof AiNotConfiguredError ? "ai_not_configured"
         : error instanceof Error && ["classification_invalid", "draft_invalid", "profile_missing"].includes(error.message)

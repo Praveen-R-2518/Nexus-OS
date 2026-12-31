@@ -1,4 +1,4 @@
-import { workflowEnabled } from "./catalog";
+import { WORKFLOW_CATALOG, workflowEnabled } from "./catalog";
 import type { MonitoringDb } from "./db";
 import { collectAlertConditions, evaluateAll } from "./evaluate";
 import { reconcileAlerts } from "./alerts";
@@ -8,60 +8,57 @@ export async function runNativeMonitoring(
   db: MonitoringDb,
   options: { sink?: AlertSink | null; now?: Date; pingHeartbeat?: typeof pingExternalHeartbeat } = {},
 ) {
-  const now = options.now ?? new Date();
-  const alive = await db.ping();
-  if (!alive) {
-    return { success: false, error: "database_unavailable", evaluated: 0, notified: 0, recovered: 0 };
-  }
-
-  await db.recordRun({
-    workflow_key: "native-monitoring",
-    outcome: "success",
-    useful: false,
-    http_status: 200,
-    duration_ms: 0,
-    error_code: null,
-    counts: {},
+  const started = Date.now();
+  const now = options.now ?? new Date(started);
+  const run = {
+    workflow_key: "native-monitoring" as const,
     enabled: workflowEnabled("native-monitoring"),
-    cadence_seconds: 600,
-  });
-
-  const heartbeats = await db.listHeartbeats();
-  const queues = await db.queueSnapshots(null);
-  const health = evaluateAll(heartbeats, queues, now);
-  const heartbeatOk = await (options.pingHeartbeat ?? pingExternalHeartbeat)();
-  const conditions = collectAlertConditions(health, now, heartbeatOk);
-  const sink = options.sink === undefined ? configuredAlertSink() : options.sink;
-  const alerts = await reconcileAlerts(db, conditions, sink, now);
-  const cleanup = await db.cleanup();
-
-  await db.recordRun({
-    workflow_key: "native-monitoring",
-    outcome: "success",
-    useful: alerts.notified + alerts.recovered > 0,
-    http_status: 200,
-    duration_ms: Math.max(0, Date.now() - now.getTime()),
-    error_code: null,
-    counts: { processed: health.length, completed: alerts.notified, failed: alerts.recovered },
-    enabled: workflowEnabled("native-monitoring"),
-    cadence_seconds: 600,
-  });
-
-  await db.updateState({
-    last_evaluated_at: now.toISOString(),
-    last_external_heartbeat_at: heartbeatOk == null ? null : now.toISOString(),
-    last_external_heartbeat_ok: heartbeatOk,
-  });
-
-  return {
-    success: true,
-    evaluated: health.length,
-    firing: conditions.length,
-    notified: alerts.notified,
-    recovered: alerts.recovered,
-    runs_deleted: cleanup.runs_deleted,
-    alerts_deleted: cleanup.alerts_deleted,
-    external_heartbeat_ok: heartbeatOk,
-    useful: alerts.notified + alerts.recovered,
+    cadence_seconds: WORKFLOW_CATALOG["native-monitoring"].cadenceSeconds,
   };
+  let result;
+  try {
+    const [heartbeats, queues] = await Promise.all([db.listHeartbeats(), db.queueSnapshots(null)]);
+    // The independent checker observes a missing evaluator. Do not alert on our own first tick.
+    const health = evaluateAll(heartbeats, queues, now).filter(w => w.workflow_key !== run.workflow_key);
+    const conditions = collectAlertConditions(health, now, null);
+    const sink = options.sink === undefined ? configuredAlertSink() : options.sink;
+    const alerts = await reconcileAlerts(db, conditions, sink, now);
+    const cleanup = await db.cleanup();
+    const heartbeatOk = alerts.failed ? null : await (options.pingHeartbeat ?? pingExternalHeartbeat)();
+    // A skipped ping cannot resolve a prior heartbeat incident.
+    const external = heartbeatOk == null ? { notified: 0, recovered: 0, failed: 0 }
+      : await reconcileAlerts(db, collectAlertConditions([], now, heartbeatOk), sink, now, true);
+    const notified = alerts.notified + external.notified;
+    const recovered = alerts.recovered + external.recovered;
+    const failed = alerts.failed + external.failed;
+    await db.updateState({
+      last_evaluated_at: now.toISOString(),
+      ...(alerts.failed ? {} : {
+        last_external_heartbeat_at: heartbeatOk == null ? null : now.toISOString(),
+        last_external_heartbeat_ok: heartbeatOk,
+      }),
+    });
+    result = {
+      success: !failed && heartbeatOk !== false,
+      evaluated: health.length,
+      firing: conditions.length + Number(heartbeatOk === false),
+      notified, recovered, failed,
+      ...cleanup,
+      external_heartbeat_ok: heartbeatOk,
+      useful: notified + recovered,
+    };
+  } catch (error) {
+    await db.recordRun({
+      ...run, outcome: "failed", useful: false, http_status: 502, duration_ms: Date.now() - started,
+      error_code: "evaluation_failed", counts: { failed: 1 },
+    }).catch(() => undefined);
+    throw error;
+  }
+  await db.recordRun({
+    ...run, outcome: result.success ? "success" : "partial", useful: result.useful > 0,
+    http_status: result.success ? 200 : 502, duration_ms: Date.now() - started,
+    error_code: result.failed ? "notification_failed" : result.success ? null : "heartbeat_failed",
+    counts: { processed: result.evaluated, completed: result.useful, failed: result.failed },
+  });
+  return result;
 }

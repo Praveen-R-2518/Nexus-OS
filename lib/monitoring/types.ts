@@ -14,11 +14,12 @@ export const NATIVE_WORKFLOW_KEYS = [
 
 export type NativeWorkflowKey = (typeof NATIVE_WORKFLOW_KEYS)[number];
 
-export type WorkflowOutcome = "success" | "empty" | "partial" | "failed" | "paused" | "disabled";
+export type WorkflowOutcome = "success" | "progress" | "empty" | "partial" | "failed" | "paused" | "disabled";
 
 export type HealthState =
   | "healthy"
   | "idle"
+  | "pending"
   | "disabled"
   | "missing_schedule"
   | "stalled"
@@ -75,6 +76,7 @@ export type QueueSnapshot = {
   exhausted: number;
   expired_leases: number;
   needs_review: number;
+  last_completed_at?: string | null;
   oldest_waiting_at: string | null;
   backlog_age_seconds: number | null;
 };

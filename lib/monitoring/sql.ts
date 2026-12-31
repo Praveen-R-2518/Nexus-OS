@@ -52,7 +52,10 @@ export function missedHeartbeat(
 ): boolean {
   const catalog = WORKFLOW_CATALOG[key];
   if (!catalog.scheduled) return false;
-  if (!dueWork(snapshot) && key !== "native-monitoring") return false;
-  if (!lastAttemptAt) return dueWork(snapshot) || key === "native-monitoring";
+  // Cron intentionally skips idle queues. Give newly due work a full grace
+  // period even when the last worker attempt was days ago.
+  if (key !== "native-monitoring" && (snapshot.pending === 0 ||
+    (snapshot.backlog_age_seconds ?? 0) < catalog.missedAfterSeconds)) return false;
+  if (!lastAttemptAt) return true;
   return now.getTime() - Date.parse(lastAttemptAt) > catalog.missedAfterSeconds * 1000;
 }

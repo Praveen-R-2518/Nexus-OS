@@ -153,8 +153,6 @@ export function workflowEnabled(key: NativeWorkflowKey): boolean {
   }
 }
 
-export const ALERT_COOLDOWN_MS = 30 * 60 * 1000;
-export const ALERT_HOURLY_LIMIT = 20;
 export const REPEATED_FAILURE_THRESHOLD = 3;
 export const RUN_RETENTION_DAYS = 14;
 export const ALERT_RETENTION_DAYS = 30;

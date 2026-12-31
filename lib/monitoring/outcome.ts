@@ -12,6 +12,11 @@ export function interpretSchedulerResult(
   if (body?.status === "paused") {
     return { outcome: "paused", useful: false, counts: {}, errorCode: null };
   }
+  // Daily reports and People return 502 even for a mixed batch.
+  if ((workflow === "daily-report" || workflow === "people-matching")
+    && num(body?.failed) > 0 && num(workflow === "daily-report" ? body?.saved : body?.completed) > 0) {
+    return { outcome: "partial", useful: true, counts: extractCounts(body), errorCode: "partial_failure" };
+  }
   if (httpStatus >= 500 || body?.success === false || typeof body?.error === "string") {
     return {
       outcome: "failed",
@@ -30,21 +35,18 @@ export function interpretSchedulerResult(
     const retried = num(body.retried);
     const parked = num(body.parked);
     const lost = num(body.lost);
-    counts.committed = committed;
-    counts.retried = retried;
-    counts.parked = parked;
-    counts.lost = lost;
-    if (lost > 0 || retried > 0) {
-      return { outcome: "partial", useful: committed + parked > 0, counts, errorCode: lost > 0 ? "lost" : "retried" };
+    if (parked > 0) {
+      return { outcome: committed ? "partial" : "failed", useful: committed > 0, counts, errorCode: "parked" };
     }
-    if (committed + parked === 0) return { outcome: "empty", useful: false, counts, errorCode: null };
+    if (lost > 0 || retried > 0) {
+      return { outcome: "partial", useful: committed > 0, counts, errorCode: lost > 0 ? "lost" : "retried" };
+    }
+    if (committed === 0) return { outcome: "empty", useful: false, counts, errorCode: null };
+    if (!num(body.completed)) return { outcome: "progress", useful: true, counts, errorCode: null };
     return { outcome: "success", useful: true, counts, errorCode: null };
   }
 
   if (workflow === "daily-report") {
-    if (num(body.failed) > 0 && num(body.saved) > 0) {
-      return { outcome: "partial", useful: true, counts, errorCode: "partial_failure" };
-    }
     if (num(body.failed) > 0) return { outcome: "failed", useful: false, counts, errorCode: "partial_failure" };
     if (num(body.saved) === 0) return { outcome: "empty", useful: false, counts, errorCode: null };
     return { outcome: "success", useful: true, counts, errorCode: null };
@@ -63,11 +65,11 @@ export function interpretSchedulerResult(
 
   if (workflow === "native-outbound") {
     const outcome = typeof body.outcome === "string" ? body.outcome : "empty";
+    if (body.autopilot === "review") return { outcome: "partial", useful: outcome === "sent", counts, errorCode: "review" };
+    if (outcome === "empty" && body.reconciled === true) return { outcome: "success", useful: true, counts, errorCode: null };
+    if (outcome === "empty" && body.autopilot === "queued") return { outcome: "progress", useful: true, counts, errorCode: null };
     if (outcome === "empty") return { outcome: "empty", useful: false, counts, errorCode: null };
     if (outcome === "sent") return { outcome: "success", useful: true, counts, errorCode: null };
-    if (outcome === "delivery_unknown" || outcome === "reconciliation_pending") {
-      return { outcome: "partial", useful: false, counts, errorCode: outcome };
-    }
     return { outcome: "partial", useful: false, counts, errorCode: outcome };
   }
 
@@ -78,16 +80,19 @@ export function interpretSchedulerResult(
     }
     if (outcome === "published") return { outcome: "success", useful: true, counts, errorCode: null };
     if (outcome === "unknown") return { outcome: "partial", useful: false, counts, errorCode: "unknown" };
-    return { outcome: outcome === "empty" ? "success" : "partial", useful: outcome !== "empty", counts, errorCode: outcome };
+    if (outcome === "empty" || outcome === "waiting") {
+      return { outcome: "progress", useful: true, counts, errorCode: null };
+    }
+    return { outcome: "partial", useful: false, counts, errorCode: outcome };
   }
 
   if (workflow === "gmail-import") {
     if (body.claimed === false) return { outcome: "empty", useful: false, counts, errorCode: null };
     if (body.completed === true) return { outcome: "success", useful: true, counts, errorCode: null };
-    if (typeof body.outcome === "string" && body.outcome !== "page_done") {
-      return { outcome: "partial", useful: num(body.recorded) > 0, counts, errorCode: String(body.outcome) };
+    if (body.outcome === "page_done" || body.outcome === "yielded") {
+      return { outcome: "progress", useful: true, counts, errorCode: null };
     }
-    return { outcome: "success", useful: true, counts, errorCode: null };
+    return { outcome: "partial", useful: num(body.recorded) > 0, counts, errorCode: "import_incomplete" };
   }
 
   if (failed > 0 && usefulWork > 0) {
@@ -95,6 +100,12 @@ export function interpretSchedulerResult(
   }
   if (failed > 0) {
     return { outcome: "partial", useful: false, counts, errorCode: "partial_failure" };
+  }
+  if (workflow === "people-matching" && num(counts.claimed) && !num(counts.completed)) {
+    return { outcome: "progress", useful: true, counts, errorCode: null };
+  }
+  if (workflow === "followups" && !num(counts.processed)) {
+    return { outcome: "empty", useful: false, counts, errorCode: null };
   }
   if (usefulWork === 0) {
     return { outcome: "empty", useful: false, counts, errorCode: null };
