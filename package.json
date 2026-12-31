@@ -2,6 +2,9 @@
   "name": "nexus-os",
   "version": "0.1.0",
   "private": true,
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "test:classify": "node scripts/member4_classification_tests.js",
     "test:classify:doc": "node scripts/member4_classification_tests.js --write-doc",

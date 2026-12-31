@@ -34,17 +34,27 @@ const store: Record<string, Row[]> = {
 };
 
 function selectBuilder(rows: Row[]) {
-  const filters: Array<[string, unknown]> = [];
+  const filters: Array<(row: Row) => boolean> = [];
   const b = {
     eq(col: string, val: unknown) {
-      filters.push([col, val]);
+      filters.push((row) => row[col] === val);
+      return b;
+    },
+    not(col: string, op: string, val: unknown) {
+      filters.push((row) => {
+        if (op === "is" && val === null) return row[col] !== null && row[col] !== undefined;
+        return row[col] !== val;
+      });
+      return b;
+    },
+    order() {
       return b;
     },
     limit(_n: number) {
       return b;
     },
     maybeSingle() {
-      const hit = rows.find((r) => filters.every(([c, v]) => r[c] === v));
+      const hit = rows.find((r) => filters.every((match) => match(r)));
       return Promise.resolve({ data: hit ? { ...hit } : null, error: null });
     },
   };

@@ -213,7 +213,7 @@ Five-stage pipeline from inbox to send:
 
 ### Prerequisites
 
-- **Node.js** 18+ (20 recommended)
+- **Node.js** 24 LTS (see `.nvmrc` and `package.json` `engines`)
 - **npm** 9+
 - **Supabase** project ([supabase.com](https://supabase.com))
 - **n8n Cloud** account ([n8n.io](https://n8n.io)) or self-hosted n8n
