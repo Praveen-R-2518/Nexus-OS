@@ -119,6 +119,9 @@ async function verify(pool: Pool) {
               );
               return new Response(null, { status: 201 });
             }
+            case "/rest/v1/rpc/record_native_workflow_run":
+              // Observation is best-effort and must not change drain results.
+              return new Response(null, { status: 204 });
             default:
               unexpectedRequests.push(endpoint);
               throw new Error(`Unexpected Supabase request ${endpoint}`);

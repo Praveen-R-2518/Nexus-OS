@@ -2,7 +2,7 @@
 
 Use one linked task per Codex session, in Plan mode followed by Build. Start with 00 to establish the deployment base. WF4 already exists at commit `48b81d5` in a separate worktree. Task 01 integrates and verifies that work. The plan files are in the current working tree; include them when preparing your integration branch.
 
-Review the [workflow baseline](BASELINE.md) and [timer and inbound rollout instructions](TIMERS-AND-INBOUND-ROLLOUT.md) for tasks 00–04. See the [native intake runbook](NATIVE-INTAKE-ROLLOUT.md) for tasks 05–09. The [mailbox and delivery runbook](NATIVE-DELIVERY-ROLLOUT.md) covers tasks 10–14 and their hosted handover checks. See [native publishing and creative workflows](NATIVE-PUBLISHING-AND-CREATIVE.md) for tasks 15–19.
+Review the [workflow baseline](BASELINE.md) and [timer and inbound rollout instructions](TIMERS-AND-INBOUND-ROLLOUT.md) for tasks 00–04. See the [native intake runbook](NATIVE-INTAKE-ROLLOUT.md) for tasks 05–09. The [mailbox and delivery runbook](NATIVE-DELIVERY-ROLLOUT.md) covers tasks 10–14 and their hosted handover checks. See [native publishing and creative workflows](NATIVE-PUBLISHING-AND-CREATIVE.md) for tasks 15–19. See [native workflow monitoring](NATIVE-MONITORING-ROLLOUT.md) for task 20.
 
 ## Copy into Codex
 
@@ -36,7 +36,7 @@ Sol 6.2 is my choice for the scoped builds. One shot means a coherent change you
 | [17 · Port X publishing](17-port-x-publishing.md) | 14 |
 | [18 · Port LinkedIn publishing](18-port-linkedin-publishing.md) | 14 |
 | [19 · Verify creative workflows already run in the app](19-verify-creative-workflows-already-run-in-the-app.md) | 00 |
-| [20 · Make failed and missing runs visible](20-make-failed-and-missing-runs-visible.md) | 01; extend across subsequent workers |
+| [20 · Make failed and missing runs visible](20-make-failed-and-missing-runs-visible.md) | 01; extend across subsequent workers. Implementation and fixture tests landed; hosted activation remains unverified. See [NATIVE-MONITORING-ROLLOUT.md](NATIVE-MONITORING-ROLLOUT.md). |
 | [21 · Rehearse cutover and rollback](21-rehearse-cutover-and-rollback.md) | All applicable workflow plans and 20 |
 | [22 · Remove n8n from the project](22-remove-n8n-from-the-project.md) | 21 plus observed production handover and agreed rollback window |
 

@@ -360,6 +360,7 @@ const schedulerTokens = {
   nativeMailbox: "NATIVE_MAILBOX_SCHEDULER_TOKEN",
   nativeOutbound: "NATIVE_OUTBOUND_SCHEDULER_TOKEN",
   socialPublication: "SOCIAL_PUBLICATION_SCHEDULER_TOKEN",
+  nativeMonitoring: "NATIVE_MONITORING_SCHEDULER_TOKEN",
 } as const;
 
 export function requireSchedulerToken(

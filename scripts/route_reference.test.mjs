@@ -31,6 +31,7 @@ const uiPages = [
 const apiRoutes = [
   "app/api/approval/route.ts",
   "app/api/workflow-logs/route.ts",
+  "app/api/workflow-health/route.ts",
   "app/settings/page.tsx", // legacy alias — must keep forwarding to /profile
 ];
 

@@ -7,7 +7,8 @@ import { ExecutiveEmptyState } from "@/components/ui/ExecutiveEmptyState";
 import { Spinner } from "@/components/ui/Spinner";
 import { TableScrollHint } from "@/components/ui/TableScrollHint";
 import { useTenantScope } from "@/components/tenant/TenantScope";
-import { workflowLogsQuery } from "@/lib/queries/fetchers";
+import { WorkflowHealthPanel } from "@/components/logs/WorkflowHealthPanel";
+import { workflowHealthQuery, workflowLogsQuery } from "@/lib/queries/fetchers";
 import { queryKeys } from "@/lib/queries/keys";
 import { cn } from "@/lib/utils";
 
@@ -61,6 +62,13 @@ export default function LogsPage() {
     staleTime: 10_000,
   });
 
+  const health = useQuery({
+    queryKey: queryKeys.workflowHealth(teamId),
+    queryFn: workflowHealthQuery,
+    enabled: queriesEnabled,
+    staleTime: 30_000,
+  });
+
   const errorMsg = error instanceof Error ? error.message : null;
   const rows = data?.data ?? [];
   const count = data?.count ?? 0;
@@ -94,20 +102,29 @@ export default function LogsPage() {
           <p className="nexus-meta text-nexus-execution">Observability</p>
           <h1 className="mt-3 nexus-app-title text-atmospheric-grey">Workflow Logs</h1>
           <p className="mt-3 max-w-2xl text-sm leading-relaxed text-muted">
-            Read-only trace of n8n pipeline steps for your team — intake, classification,
-            drafting, sending, and reporting.
+            Native workflow health for this workspace, plus the read-only trace of pipeline
+            steps — intake, classification, drafting, sending, and reporting.
           </p>
         </div>
         <button
           type="button"
-          onClick={() => void refetch()}
-          disabled={isFetching}
+          onClick={() => {
+            void refetch();
+            void health.refetch();
+          }}
+          disabled={isFetching || health.isFetching}
           className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-2 rounded-xl border border-border-strong bg-surface-muted px-4 py-2 text-sm font-medium text-atmospheric-grey transition hover:bg-surface-elevated disabled:cursor-not-allowed disabled:opacity-60"
         >
           <RotateCw className={cn("h-4 w-4", isFetching && "animate-spin")} aria-hidden />
           Refresh
         </button>
       </header>
+
+      <WorkflowHealthPanel
+        data={health.data}
+        isPending={health.isPending}
+        error={health.error instanceof Error ? health.error.message : null}
+      />
 
       <div className="flex flex-wrap items-center gap-2">
         {RESULT_FILTERS.map((f) => (
@@ -145,7 +162,7 @@ export default function LogsPage() {
       ) : rows.length === 0 ? (
         <ExecutiveEmptyState
           title="No workflow logs yet."
-          description="Logs appear here as n8n workflows run for your team."
+          description="Logs appear here as native workers and remaining compatibility workflows run for your team."
           icon={<AlertTriangle className="shrink-0" aria-hidden />}
           className="app-glass-card"
         />

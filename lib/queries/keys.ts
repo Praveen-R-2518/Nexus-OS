@@ -39,6 +39,9 @@ export const queryKeys = {
   workflowLogs: (teamId: string | null, resultFilter: string, offset: number) =>
     [...queryKeys.root(teamId), "workflowLogs", resultFilter, offset] as const,
 
+  workflowHealth: (teamId: string | null) =>
+    [...queryKeys.root(teamId), "workflowHealth"] as const,
+
   employees: (
     teamId: string | null,
     q: string,

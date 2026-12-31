@@ -1,6 +1,7 @@
 import { JSON_LIMITS, jsonError, rateLimit, readJsonObjectWithLimit, requireApiOrgContext } from "@/lib/api-security";
 import { generateImage } from "@/lib/posts/ai";
 import { readCreativeImage, renderCreativeImage, saveCreativeImage, sourceGeneration } from "@/lib/posts/creative-media";
+import { observeSchedulerResponse } from "@/lib/monitoring/observe";
 import { creativeRequest } from "@/lib/posts/creative-request";
 
 export const dynamic = "force-dynamic";
@@ -20,9 +21,10 @@ export async function POST(request: Request) {
   const asset = typeof body.referenceAssetPath === "string" ? body.referenceAssetPath.trim() || null : null;
   if (!prompt || prompt.length > 8_000) return jsonError("Enter an image prompt of up to 8,000 characters", 400);
 
-  return creativeRequest(request, org, "generate-image", { prompt, parent, asset }, async () => {
+  const startedAt = Date.now();
+  return observeSchedulerResponse("creative", startedAt, await creativeRequest(request, org, "generate-image", { prompt, parent, asset }, async () => {
     if (parent) await sourceGeneration(org, parent);
     const reference = asset ? await readCreativeImage(org, "brand-assets", asset) : null;
     return saveCreativeImage(org, await generateImage({ prompt, reference }), parent);
-  }, (body) => renderCreativeImage(org, body));
+  }, (body) => renderCreativeImage(org, body)));
 }

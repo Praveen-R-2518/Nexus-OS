@@ -1,5 +1,6 @@
 import { JSON_LIMITS, jsonError, rateLimit, readJsonObjectWithLimit, requireApiOrgContext } from "@/lib/api-security";
 import { enhanceCaption } from "@/lib/posts/ai";
+import { observeSchedulerResponse } from "@/lib/monitoring/observe";
 import { creativeRequest } from "@/lib/posts/creative-request";
 import { POST_PLATFORMS } from "@/lib/posts/types";
 
@@ -18,7 +19,8 @@ export async function POST(request: Request) {
   const caption = typeof body.caption === "string" ? body.caption.trim() : "";
   const platform = POST_PLATFORMS.find((item) => item === body.platform) ?? null;
   if (!caption || caption.length > 8_000) return jsonError("Enter a caption of up to 8,000 characters", 400);
-  return creativeRequest(request, org, "enhance-caption", { caption, platform }, async () => ({
+  const startedAt = Date.now();
+  return observeSchedulerResponse("creative", startedAt, await creativeRequest(request, org, "enhance-caption", { caption, platform }, async () => ({
     caption: await enhanceCaption({ caption, platform }),
-  }));
+  })));
 }

@@ -1,6 +1,7 @@
 import { JSON_LIMITS, jsonError, rateLimit, readJsonObjectWithLimit, requireApiOrgContext } from "@/lib/api-security";
 import { captionFromImage } from "@/lib/posts/ai";
 import { creativeVisionUrl } from "@/lib/posts/creative-media";
+import { observeSchedulerResponse } from "@/lib/monitoring/observe";
 import { creativeRequest } from "@/lib/posts/creative-request";
 
 export const dynamic = "force-dynamic";
@@ -20,8 +21,9 @@ export async function POST(request: Request) {
   if (!mediaPath || (hint && hint.length > 8_000)) {
     return jsonError("Choose an image and keep the caption hint under 8,000 characters", 400);
   }
-  return creativeRequest(request, org, "vision-caption", { mediaPath, hint }, async () => {
+  const startedAt = Date.now();
+  return observeSchedulerResponse("creative", startedAt, await creativeRequest(request, org, "vision-caption", { mediaPath, hint }, async () => {
     const imageDataUrl = await creativeVisionUrl(org, mediaPath);
     return { caption: await captionFromImage({ imageDataUrl, hint }) };
-  });
+  }));
 }

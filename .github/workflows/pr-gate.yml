@@ -42,6 +42,7 @@ jobs:
           export NATIVE_DELIVERY_TEST_DATABASE_URL="$TEST_DATABASE_URL"
           export NATIVE_SOCIAL_TEST_DATABASE_URL="$TEST_DATABASE_URL"
           export FOLLOWUP_TEST_DATABASE_URL="$TEST_DATABASE_URL"
+          export MONITORING_TEST_DATABASE_URL="$TEST_DATABASE_URL"
           npm run test:native
 
       - name: Run launch gate

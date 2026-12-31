@@ -16,6 +16,8 @@ Expose tenant-filtered status to authorized users and cross-team operational dat
 
 Use synthetic failures, a missed heartbeat, partial failures reported with HTTP 200 and two tenants. Confirm one actionable alert reaches a test sink and recovers when healthy. Flag external monitoring activation separately.
 
+Implementation status: native heartbeats, queue snapshots, alerts, `/logs` health and fixture tests are in the repository. Hosted Cron, live alert delivery and production heartbeat observation are not activated. Follow [NATIVE-MONITORING-ROLLOUT.md](NATIVE-MONITORING-ROLLOUT.md).
+
 ## Codex handoff
 
 Use Plan mode to trace the current caller, storage, failure paths and relevant tests. Identify any schema or permission change and the recovery path. Then build this file’s scope in one reviewable change. Run the relevant existing tests plus the regressions above. Report the files changed, commands and outcomes, rollback procedure, and any checks requiring access to a live system.

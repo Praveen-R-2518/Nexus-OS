@@ -136,6 +136,16 @@ export interface WorkflowLogsPage {
   offset: number;
 }
 
+export async function workflowHealthQuery(): Promise<import("@/lib/monitoring/types").TenantHealthSnapshot> {
+  const res = await authenticatedFetch("/api/workflow-health");
+  const json = await readJson<import("@/lib/monitoring/types").TenantHealthSnapshot & { error?: string }>(res);
+  if (!res.ok) throw new Error(errFrom(res, json));
+  if (!Array.isArray(json.workflows)) {
+    throw new Error("Invalid workflow health response");
+  }
+  return json;
+}
+
 export async function workflowLogsQuery(
   result: string,
   offset: number,

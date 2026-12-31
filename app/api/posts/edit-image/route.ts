@@ -1,6 +1,7 @@
 import { JSON_LIMITS, jsonError, rateLimit, readJsonObjectWithLimit, requireApiOrgContext } from "@/lib/api-security";
 import { generateImage } from "@/lib/posts/ai";
 import { readCreativeImage, renderCreativeImage, saveCreativeImage, sourceGeneration } from "@/lib/posts/creative-media";
+import { observeSchedulerResponse } from "@/lib/monitoring/observe";
 import { creativeRequest } from "@/lib/posts/creative-request";
 
 export const dynamic = "force-dynamic";
@@ -20,9 +21,10 @@ export async function POST(request: Request) {
   if (!editOf || !prompt || prompt.length > 8_000) {
     return jsonError("Choose a source image and enter up to 8,000 characters of instructions", 400);
   }
-  return creativeRequest(request, org, "edit-image", { editOf, prompt }, async () => {
+  const startedAt = Date.now();
+  return observeSchedulerResponse("creative", startedAt, await creativeRequest(request, org, "edit-image", { editOf, prompt }, async () => {
     const path = await sourceGeneration(org, editOf);
     const reference = await readCreativeImage(org, "post-media", path);
     return saveCreativeImage(org, await generateImage({ prompt, reference }), editOf);
-  }, (body) => renderCreativeImage(org, body));
+  }, (body) => renderCreativeImage(org, body)));
 }
